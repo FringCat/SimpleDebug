@@ -1,0 +1,15 @@
+Package: simple-debug
+Version: @VERSION@
+Section: electronics
+Priority: optional
+Architecture: amd64
+Depends: libc6 (>= 2.34), libgcc-s1 (>= 10), libstdc++6 (>= 11), libopengl0, zenity | kdialog
+Recommends: fonts-noto-cjk
+Suggests: segger-j-link
+Maintainer: SimpleDebug <simpledebug@localhost>
+Description: J-Link flash, RTT, and scope debugger (SimpleDebug)
+ SimpleDebug integrates J-Flash-style programming, J-Link RTT terminal,
+ and J-Scope-style RAM waveform viewing in one ImGui desktop app.
+ .
+ Requires SEGGER J-Link software installed separately (libjlinkarm.so,
+ JLinkExe under /opt/SEGGER/JLink). Run from your firmware project root.

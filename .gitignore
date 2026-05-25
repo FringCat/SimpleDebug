@@ -1,0 +1,16 @@
+build/
+build-deb/
+dist/
+.cache/
+simple_debug.ini
+motor_debug.ini
+imgui.ini
+.generated_flash.jlink
+simple_debug_rtt.log
+simple_debug_scope.csv
+motor_debug_rtt.log
+motor_debug_scope.csv
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+case "$1" in
+  configure)
+    if ! command -v JLinkExe >/dev/null 2>&1; then
+      if [ -x /opt/SEGGER/JLink/JLinkExe ]; then
+        echo "SimpleDebug: add /opt/SEGGER/JLink to PATH to use JLinkExe, e.g."
+        echo "  echo 'export PATH=/opt/SEGGER/JLink:\$PATH' >> ~/.bashrc"
+      else
+        echo "SimpleDebug: install SEGGER J-Link from https://www.segger.com/downloads/jlink/"
+        echo "  (provides /opt/SEGGER/JLink/libjlinkarm.so and JLinkExe)"
+      fi
+    fi
+    ;;
+esac
+exit 0

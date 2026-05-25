@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=SimpleDebug
+GenericName=Embedded debugger
+Comment=J-Link flash, RTT terminal, and RAM scope
+Exec=simple_debug
+Icon=utilities-terminal
+Terminal=false
+Type=Application
+Categories=Development;Electronics;
+Keywords=J-Link;RTT;scope;flash;embedded;
