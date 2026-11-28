@@ -1400,7 +1400,7 @@ bool App::init(GLFWwindow* window) {
     const std::filesystem::path cfg = config_dir(impl_->root);
     // 布局版本：本轮重排了面板尺寸（底部一行更高、连接面板更宽），老 ini 会让
     // 用户看到旧的比例，所以换名从默认布局起步；用户再拖一次就存到新文件里。
-    ini_path_ = (cfg / "simple_debug_v2.ini").string();
+    ini_path_ = (cfg / "simple_debug_v3.ini").string();
     if (!std::filesystem::exists(ini_path_, ini_ec)) {
       const auto legacy_tool = impl_->root / "tool/motor_debug.ini";
       const auto legacy_root = impl_->root / "motor_debug.ini";
@@ -2357,6 +2357,8 @@ void App::setup_default_dock_layout(ImGuiID dockspace_id, const ImVec2& size) {
   ImGui::DockBuilderDockWindow(panel_window_name("tab_flash", "panel_flash").c_str(),
                                dock_bottom_left);
   ImGui::DockBuilderDockWindow(panel_window_name("tab_rtt", "panel_rtt").c_str(), dock_bottom);
+  // 终端默认和 RTT 叠成一个 tab：两者都是"看输出 + 敲东西"，放一起最省地方。
+  ImGui::DockBuilderDockWindow(panel_window_name("tab_term", "panel_term").c_str(), dock_bottom);
   ImGui::DockBuilderDockWindow(panel_window_name("tab_scope", "panel_scope").c_str(), dock_main);
   ImGui::DockBuilderFinish(dockspace_id);
 }
@@ -2368,6 +2370,7 @@ void App::draw_menu_bar() {
       ImGui::MenuItem(tr("tab_flash"), nullptr, &show_flash_);
       ImGui::MenuItem(tr("tab_rtt"), nullptr, &show_rtt_);
       ImGui::MenuItem(tr("tab_scope"), nullptr, &show_scope_);
+      ImGui::MenuItem(tr("tab_term"), nullptr, &show_terminal_);
       ImGui::Separator();
       if (ImGui::MenuItem(tr("reset_layout"))) {
         reset_dock_layout();
@@ -3255,6 +3258,184 @@ bool draw_scope_var_tree_node(ScopeVarTreeNode& node, const std::string& label, 
 
 }  // namespace
 
+void App::start_terminal() {
+  std::string err;
+  term_.stop();
+  term_lines_.clear();
+  std::filesystem::path cwd = impl_->root;
+  if (!term_.start(term_shell_, cwd, err)) {
+    term_lines_.push_back(std::string(tr("term_start_failed")) + " " + err);
+    log_event(term_lines_.back());
+    return;
+  }
+  term_lines_.push_back(std::string(tr("term_started")) + " " + display_path(cwd));
+  term_scroll_to_bottom_ = true;
+  term_refocus_ = true;
+}
+
+void App::terminal_send_input() {
+  std::string line = term_input_;
+  if (line.empty()) return;
+  // 先把输入回显到终端里（shell 自己也会回显一部分，但管道模式下它不回显，
+  // 所以这里补一行 "> cmd"，看起来才像真终端）。
+  term_lines_.push_back(std::string("> ") + line);
+  if (!term_.running()) {
+    start_terminal();
+  }
+  std::string payload = line;
+  payload += "\r\n";
+  if (!term_.send(payload)) {
+    term_lines_.push_back(tr("term_not_running"));
+  }
+  term_input_[0] = '\0';
+  term_scroll_to_bottom_ = true;
+  term_refocus_ = true;
+}
+
+void App::draw_terminal_panel() {
+  // 第一次显示这个面板就把 shell 起起来：用户不会先去点「启动」。
+  if (!term_started_once_) {
+    term_started_once_ = true;
+    if (!term_.running()) {
+      start_terminal();
+    }
+  }
+
+  // 收输出：reader 线程只管塞队列，这里每帧取空一次。
+  for (std::string& l : term_.take_lines()) {
+    term_lines_.push_back(std::move(l));
+  }
+  if (term_lines_.size() > 4000) {
+    term_lines_.erase(term_lines_.begin(),
+                      term_lines_.begin() + static_cast<std::ptrdiff_t>(term_lines_.size() - 4000));
+  }
+
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const float gap = style.ItemSpacing.x;
+  const float footer_h = ImGui::GetFrameHeight() + style.ItemSpacing.y;
+  const float btn_w = ImGui::GetFrameHeight() + 10.0f;
+
+  // 标题行：终端 + [shell 选择] + 右侧 [清空][复制][重启]
+  ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text_muted);
+  ImGui::TextUnformatted("Terminal");
+  ImGui::PopStyleColor();
+
+  const float content_right = ImGui::GetWindowContentRegionMax().x;
+  const float total_w = btn_w * 3.0f + gap * 2.0f;
+  if (content_right - ImGui::GetCursorPosX() > total_w + 16.0f) {
+    ImGui::SameLine(content_right - total_w);
+    if (secondary_button("##term_clear", ImVec2(btn_w, ImGui::GetFrameHeight()), Icon::Trash)) {
+      term_lines_.clear();
+      term_.clear_output();
+      term_scroll_to_bottom_ = true;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("term_clear"));
+    ImGui::SameLine(0.0f, gap);
+    if (secondary_button("##term_copy", ImVec2(btn_w, ImGui::GetFrameHeight()), Icon::Copy)) {
+      std::string all;
+      for (const std::string& l : term_lines_) {
+        all += l;
+        all.push_back('\n');
+      }
+      ImGui::SetClipboardText(all.c_str());
+      log_event(tr("term_copy_done"));
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("term_copy"));
+    ImGui::SameLine(0.0f, gap);
+    if (secondary_button("##term_restart", ImVec2(btn_w, ImGui::GetFrameHeight()), Icon::Refresh)) {
+      start_terminal();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("term_restart"));
+  }
+
+  // shell 选择 + 运行状态
+  {
+    const char* cur = term_shell_ == md::TerminalSession::Shell::PowerShell ? tr("term_shell_ps")
+                                                                            : tr("term_shell_cmd");
+    ImGui::SetNextItemWidth(150.0f);
+    if (ImGui::BeginCombo("##term_shell", cur, ImGuiComboFlags_HeightSmall)) {
+      if (ImGui::Selectable(tr("term_shell_cmd"), term_shell_ == md::TerminalSession::Shell::Cmd)) {
+        term_shell_ = md::TerminalSession::Shell::Cmd;
+        start_terminal();
+      }
+      if (ImGui::Selectable(tr("term_shell_ps"),
+                            term_shell_ == md::TerminalSession::Shell::PowerShell)) {
+        term_shell_ = md::TerminalSession::Shell::PowerShell;
+        start_terminal();
+      }
+      ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    status_pill(term_.running() ? tr("term_running") : tr("term_stopped"),
+                term_.running() ? g_pal.success : g_pal.warn);
+    if (!term_.running()) {
+      ImGui::SameLine();
+      if (secondary_button(tr("term_start"), ImVec2(0.0f, 0.0f), Icon::Play)) {
+        start_terminal();
+      }
+    }
+  }
+
+  // 输出区（等宽 + 虚拟化 + 贴底）
+  const float body_top = ImGui::GetCursorPosY();
+  const float panel_bottom = ImGui::GetWindowHeight() - style.WindowPadding.y;
+  const float log_h = std::max(40.0f, panel_bottom - footer_h - body_top - style.ItemSpacing.y);
+  ImGui::PushFont(g_font_mono);
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, g_pal.surface);
+  ImGui::BeginChild("term_out", ImVec2(0.0f, log_h), ImGuiChildFlags_None,
+                    ImGuiWindowFlags_HorizontalScrollbar);
+  const float scroll_max_prev = ImGui::GetScrollMaxY();
+  const bool stick = term_scroll_to_bottom_ || scroll_max_prev <= 0.0f ||
+                     ImGui::GetScrollY() >= scroll_max_prev - 1.0f;
+  if (term_lines_.empty()) {
+    ImGui::PopFont();
+    empty_hint(Icon::Bolt, tr("term_empty_title"), tr("term_empty_sub"), nullptr);
+    ImGui::PushFont(g_font_mono);
+  } else {
+    ImGuiListClipper clipper;
+    clipper.Begin(static_cast<int>(term_lines_.size()));
+    while (clipper.Step()) {
+      for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+        const std::string& l = term_lines_[static_cast<std::size_t>(i)];
+        if (!l.empty() && l[0] == '>') {
+          ImGui::PushStyleColor(ImGuiCol_Text, g_pal.accent);
+          ImGui::TextUnformatted(l.c_str());
+          ImGui::PopStyleColor();
+        } else {
+          ImGui::TextUnformatted(l.c_str());
+        }
+      }
+    }
+    if (stick) {
+      ImGui::SetScrollHereY(1.0f);
+    }
+  }
+  ImGui::EndChild();
+  ImGui::PopStyleColor();
+  ImGui::PopStyleVar(2);
+  ImGui::PopFont();
+  term_scroll_to_bottom_ = false;
+
+  // 输入行：回车发送，发完把焦点留在输入框（终端的基本手感）。
+  if (term_refocus_) {
+    ImGui::SetKeyboardFocusHere();
+    term_refocus_ = false;
+  }
+  ImGui::SetNextItemWidth(-1.0f);
+  const bool submitted = ImGui::InputTextWithHint(
+      "##term_in", tr("term_hint"), term_input_, sizeof(term_input_),
+      ImGuiInputTextFlags_EnterReturnsTrue);
+  if (ImGui::IsItemActive()) {
+    term_scroll_to_bottom_ = false;  // 正在打字时不要把滚动条拽走
+  }
+  if (submitted) {
+    terminal_send_input();
+    ImGui::SetKeyboardFocusHere(-1);  // 下一帧重新聚焦，连续敲命令不用再点
+  }
+}
+
 void App::draw_scope_var_picker() {
   if (open_scope_var_picker_) {
     ImGui::OpenPopup("###scope_var_modal");
@@ -3774,6 +3955,7 @@ void App::draw_dock_panels() {
       {"tab_flash", "panel_flash", &show_flash_, &App::draw_flash_panel},
       {"tab_rtt", "panel_rtt", &show_rtt_, &App::draw_rtt_panel},
       {"tab_scope", "panel_scope", &show_scope_, &App::draw_scope_panel},
+      {"tab_term", "panel_term", &show_terminal_, &App::draw_terminal_panel},
   };
   for (const Panel& p : panels) {
     if (p.open != nullptr && !*p.open) {

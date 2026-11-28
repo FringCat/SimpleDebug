@@ -268,3 +268,28 @@ $env:SIMPLEDEBUG_FAKE_RTT = "1"
 4. 开「暂停刷新」→ 面板停住，底部 `ok/drop` 计数继续涨；关掉后补齐。
 5. 多通道时 `发送通道` 选 1，发一段文本，固件端应只在 1 号 aDown 收到。
 6. 断开重连后再扫一次（选项 → 重新扫描通道）不崩、通道列表刷新。
+## 9. 内嵌终端（2026-11-29）
+
+### 9.1 做了什么
+
+- 新增 `src/terminal.{hpp,cpp}`：`TerminalSession` 用管道把 `cmd.exe /Q /K chcp 65001 >nul`
+  或 `powershell.exe -NoLogo -NoExit` 接进来，reader 线程把 stdout/stderr 收成行，
+  顺便剥掉 ANSI 转义与 `\r`（`sanitize_terminal_line()`）。
+- 新面板「终端」默认和 RTT 叠成一个 tab（两者都是"看输出 + 敲东西"）。
+  第一次显示自动起 shell；右上角三个图标按钮 = 清空 / 复制全部 / 重启。
+- 回车发送、发完自动把焦点留在输入框；输出区等宽字体 + `ImGuiListClipper` 虚拟化 + 贴底滚动。
+- 停靠 ini 从 `simple_debug_v2.ini` 升到 `simple_debug_v3.ini`，让新布局（含终端 tab）重建一次。
+
+### 9.2 已知限制
+
+| 现象 | 原因 | 规避 |
+| --- | --- | --- |
+| 往 **cmd** 里输入中文会出现 `More?` 或乱码 | cmd 的管道 stdin 按本地 OEM 代码页解析，`chcp 65001` 只影响输出；UTF-8 与 OEM 两种编码在实测里都不稳 | 用 PowerShell（`[Console]::InputEncoding=UTF8` 已在启动参数里设好），或只敲 ASCII |
+| 上行键不回溯历史 | 管道模式没有控制台的行编辑 | 需要的话后续做本地历史（`term_input_` 环形缓冲 + ↑↓ 回调） |
+| `cls` / `clear` 不清屏 | 清屏靠 ANSI/控制台 API，管道里收不到 | 用面板右上角的清空按钮 |
+
+### 9.3 自测记录
+
+- `ver` → 回显 `> ver`（强调色）+ `Microsoft Windows [Version 10.0.26200.9974]`。
+- 切换 shell（combo）会重启会话并把工作目录设成 `--root` 指定的工程目录。
+- 输入框回车后焦点保持，可连续敲命令。

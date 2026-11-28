@@ -88,6 +88,7 @@ if(WIN32 AND NOT SD_CONSOLE)
     src/flash_runner.cpp
     src/project.cpp
     src/flash_script.cpp
+  src/terminal.cpp
     src/file_dialog.cpp
     src/jlink_devices.cpp
     ${SD_CORE_SOURCES}
@@ -103,6 +104,7 @@ else()
     src/flash_runner.cpp
     src/project.cpp
     src/flash_script.cpp
+  src/terminal.cpp
     src/file_dialog.cpp
     src/jlink_devices.cpp
     ${SD_CORE_SOURCES}

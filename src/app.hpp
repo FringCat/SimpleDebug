@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "jlink_drv.hpp"
+#include "terminal.hpp"
 #include "project.hpp"
 #include "scope_channel.hpp"
 
@@ -106,6 +107,7 @@ private:
   bool show_flash_ = true;
   bool show_rtt_ = true;
   bool show_scope_ = true;
+  bool show_terminal_ = true;
   bool dock_layout_built_ = false;
 
   char scope_sym_filter_[128]{};
@@ -141,6 +143,19 @@ private:
   bool rtt_hex_ = false;          // 按十六进制显示（协议包分析）
   bool rtt_paused_ = false;       // 暂停刷新（后台继续收，恢复后一次性补上）
   void scan_rtt_channels();       // 调驱动扫描 + 更新 UI 状态 + 写日志
+
+  // ---- 内嵌终端 ----
+  md::TerminalSession term_;
+  md::TerminalSession::Shell term_shell_ = md::TerminalSession::Shell::Cmd;
+  std::vector<std::string> term_lines_;
+  char term_input_[1024] = {};
+  std::string term_cwd_;          // 当前工作目录（启动时写进 shell）
+  bool term_scroll_to_bottom_ = true;
+  bool term_refocus_ = true;
+  bool term_started_once_ = false;
+  void start_terminal();          // 起 shell（已在跑就先停）
+  void terminal_send_input();     // 把 term_input_ 送进 shell 并回显一行 "> ..."
+  void draw_terminal_panel();
 
   // RTT 文本每变一次就 +1；面板只在变化时重新切行，避免每帧对几百 KB 文本做一遍解析。
   std::uint64_t rtt_revision_ = 0;
