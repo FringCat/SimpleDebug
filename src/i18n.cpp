@@ -53,6 +53,15 @@ const std::unordered_map<std::string, const char*> kZh = {
     {"rtt_filter", "过滤"},
     {"rtt_filter_hint", "只显示包含这些字样的行…"},
     {"rtt_send_hint", "输入要发给目标板的一行文本，回车/点发送即发出"},
+  {"rtt_options", "RTT 选项"},
+  {"rtt_timestamps", "行首加时间戳"},
+  {"rtt_hex", "按十六进制显示"},
+  {"rtt_pause", "暂停刷新（后台继续收）"},
+  {"rtt_rescan", "重新扫描通道"},
+  {"rtt_channel", "接收通道"},
+  {"rtt_send_channel", "发送通道"},
+  {"rtt_channels_found", "发现 %d 个 RTT 通道"},
+  {"rtt_channels_scan_failed", "没找到 RTT 控制块："},
     {"send", "发送"},
     {"scope_channels", "通道"},
     {"scope_pick_vars", "选择变量"},
@@ -195,6 +204,15 @@ const std::unordered_map<std::string, const char*> kEn = {
     {"rtt_filter", "Filter"},
     {"rtt_filter_hint", "Only show lines containing…"},
     {"rtt_send_hint", "Type one line to send to the target, then press Send"},
+  {"rtt_options", "RTT options"},
+  {"rtt_timestamps", "Timestamp each line"},
+  {"rtt_hex", "Show as hex"},
+  {"rtt_pause", "Pause refresh (keep buffering)"},
+  {"rtt_rescan", "Rescan channels"},
+  {"rtt_channel", "Channels"},
+  {"rtt_send_channel", "Send to"},
+  {"rtt_channels_found", "Found %d RTT channels"},
+  {"rtt_channels_scan_failed", "No RTT control block found: "},
     {"send", "Send"},
     {"scope_channels", "Channels"},
     {"scope_pick_vars", "Pick variables"},
@@ -304,3 +322,4 @@ const char* tr(const char* key) {
 }
 
 }  // namespace md
+

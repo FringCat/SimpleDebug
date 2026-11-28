@@ -1,12 +1,14 @@
 #pragma once
 
 #include <chrono>
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
 
+#include "jlink_drv.hpp"
 #include "project.hpp"
 #include "scope_channel.hpp"
 
@@ -127,6 +129,18 @@ private:
   std::string status_;
   std::string rtt_text_;
   std::vector<std::string> flash_log_;
+
+  // ---- RTT ----
+  // 固件里开出来的通道（SEGGER_RTT_CB 里解析出来的），空表示还没扫描/没找到。
+  std::vector<md::RttChannel> rtt_channels_;
+  // 每个通道是否接收（列表最多 8 个，UI 用复选框控制）。
+  std::array<bool, 8> rtt_chan_on_{};
+  bool rtt_chan_ready_ = false;   // 扫描过一次（成功或失败），避免每帧重扫
+  int rtt_tx_chan_ = 0;           // 发送到哪个通道
+  bool rtt_timestamp_ = false;    // 行首加 [hh:mm:ss.mmm]
+  bool rtt_hex_ = false;          // 按十六进制显示（协议包分析）
+  bool rtt_paused_ = false;       // 暂停刷新（后台继续收，恢复后一次性补上）
+  void scan_rtt_channels();       // 调驱动扫描 + 更新 UI 状态 + 写日志
 
   // RTT 文本每变一次就 +1；面板只在变化时重新切行，避免每帧对几百 KB 文本做一遍解析。
   std::uint64_t rtt_revision_ = 0;

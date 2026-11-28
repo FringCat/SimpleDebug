@@ -1,6 +1,8 @@
 #include "jlink_drv.hpp"
 
 #include <cstdio>
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <sstream>
 #include <vector>
@@ -36,6 +38,25 @@ bool any_symbol(DynamicLibrary& lib, std::initializer_list<const char*> names) {
 
 JLinkDrv::~JLinkDrv() { unload(); }
 
+namespace {
+// 没有硬件时用来验证 RTT 面板的假数据源：设置环境变量 SIMPLEDEBUG_FAKE_RTT=1
+// 后，扫描返回两个通道、读取按时间生成递增的文本（终端风格 + 遥测风格）。
+// 只想看界面时很方便，正式调试硬件时不要设这个变量。
+bool fake_rtt_enabled() {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* v = std::getenv("SIMPLEDEBUG_FAKE_RTT");
+    cached = (v != nullptr && v[0] != '\0' && v[0] != '0') ? 1 : 0;
+  }
+  return cached == 1;
+}
+
+std::uint64_t fake_now_ms() {
+  using namespace std::chrono;
+  return static_cast<std::uint64_t>(
+      duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+}  // namespace
 bool JLinkDrv::load(std::string& err) {
   std::lock_guard<std::recursive_mutex> lock(mu_);
   if (loaded_.load()) return true;
@@ -327,7 +348,33 @@ bool JLinkDrv::rtt_stop(std::string& err) {
 
 int JLinkDrv::rtt_read(std::uint32_t channel, char* buf, int cap) {
   std::lock_guard<std::recursive_mutex> lock(mu_);
-  if (fn_rtt_read_ == nullptr || buf == nullptr || cap <= 0) return -1;
+  if (buf == nullptr || cap <= 0) return -1;
+  if (fake_rtt_enabled()) {
+    // 每 200ms 给每个通道吐一行，模拟真实固件的输出节奏。
+    static std::uint64_t last_ms[8] = {0};
+    static unsigned counter[8] = {0};
+    const std::uint64_t now = fake_now_ms();
+    const std::size_t ch = channel < 8 ? channel : 0;
+    if (now - last_ms[ch] < 200) return 0;
+    last_ms[ch] = now;
+    ++counter[ch];
+    char line[128];
+    int n = 0;
+    if (ch == 0) {
+      n = std::snprintf(line, sizeof(line), "tick=%u  vbus=%.2f  rpm=%d\n", counter[0],
+                        24.0 + 0.1 * static_cast<double>(counter[0] % 7),
+                        1200 + static_cast<int>(counter[0] % 30));
+    } else {
+      n = std::snprintf(line, sizeof(line), "ch1 pkt %u: 01 A5 %02X %02X\n", counter[1],
+                        static_cast<unsigned>(counter[1] & 0xFF),
+                        static_cast<unsigned>((counter[1] * 7) & 0xFF));
+    }
+    if (n <= 0) return 0;
+    if (n > cap) n = cap;
+    std::memcpy(buf, line, static_cast<std::size_t>(n));
+    return n;
+  }
+  if (fn_rtt_read_ == nullptr) return -1;
   return fn_rtt_read_(channel, buf, cap);
 }
 
@@ -335,6 +382,147 @@ int JLinkDrv::rtt_write(std::uint32_t channel, const char* buf, int len) {
   std::lock_guard<std::recursive_mutex> lock(mu_);
   if (fn_rtt_write_ == nullptr || buf == nullptr || len <= 0) return -1;
   return fn_rtt_write_(channel, buf, len);
+}
+
+void JLinkDrv::set_rtt_scan_range(std::uint32_t begin, std::uint32_t end) {
+  if (end <= begin || (end - begin) > (16u << 20)) {
+    return;  // 只接受合理窗口，避免误配置把 4GB 都扫一遍
+  }
+  rtt_scan_begin_ = begin;
+  rtt_scan_end_ = end;
+}
+
+// SEGGER_RTT_CB 在 32 位目标上的布局（arm-none-eabi / RTT v6~v7）：
+//   0   char acID[16]          "SEGGER RTT"
+//   16  int  MaxNumUpBuffers
+//   20  int  MaxNumDownBuffers
+//   24  aUp[n]    每个 24 字节：sName,pBuffer,SizeOfBuffer,RdOff,WrOff,Flags
+//   ..  aDown[n]  同上
+// 64 位目标布局不同，这里只处理 MCU（32 位）的情况，并做严格边界校验。
+namespace {
+constexpr std::uint32_t kRttBufDescSize = 24;
+constexpr std::uint32_t kRttMaxChannels = 16;
+
+std::uint32_t rd32(const std::uint8_t* p) {
+  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+         (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+}  // namespace
+
+
+bool JLinkDrv::rtt_scan_channels(std::vector<RttChannel>& out, std::string& err) {
+  out.clear();
+  if (fake_rtt_enabled()) {
+    RttChannel a;
+    a.index = 0;
+    a.name = "Terminal";
+    a.up_size = 1024;
+    a.down_size = 16;
+    out.push_back(a);
+    RttChannel b;
+    b.index = 1;
+    b.name = "Telemetry";
+    b.up_size = 512;
+    b.down_size = 0;
+    out.push_back(b);
+    return true;
+  }
+  if (!open_.load()) {
+    err = "not connected";
+    return false;
+  }
+
+  // 1) 在 RAM 里按 1KB 粒度找 "SEGGER RTT" 魔数。
+  const std::uint8_t magic[10] = {'S', 'E', 'G', 'G', 'E', 'R', ' ', 'R', 'T', 'T'};
+  constexpr int kBlock = 1024;
+  std::uint8_t block[kBlock + 16];
+  std::string read_err;
+  std::uint32_t found = 0;
+  for (std::uint32_t addr = rtt_scan_begin_; addr < rtt_scan_end_; addr += kBlock) {
+    const int n = static_cast<int>(
+        std::min<std::uint32_t>(kBlock + 16, rtt_scan_end_ - addr));
+    if (!read_mem_bytes(addr, block, n, read_err)) {
+      // 读到空洞（比如 SRAM 之外）就跳过，不整体失败
+      continue;
+    }
+    for (int i = 0; i + 10 <= n; ++i) {
+      if (std::memcmp(block + i, magic, sizeof(magic)) == 0) {
+        found = addr + static_cast<std::uint32_t>(i);
+        break;
+      }
+    }
+    if (found != 0) break;
+  }
+  if (found == 0) {
+    err = "没有在 RAM 里找到 SEGGER RTT 控制块（扫描窗口 " + hex32(rtt_scan_begin_) +
+          " .. " + hex32(rtt_scan_end_) + "）";
+    return false;
+  }
+
+  // 2) 读出控制块头部 + 两组缓冲区描述符。
+  std::uint8_t cb[24 + 2 * kRttMaxChannels * kRttBufDescSize];
+  const int head_len = 24;
+  if (!read_mem_bytes(found, cb, head_len, err)) {
+    err = "读 RTT 控制块失败 @" + hex32(found);
+    return false;
+  }
+  const std::uint32_t num_up = rd32(cb + 16);
+  const std::uint32_t num_down = rd32(cb + 20);
+  if (num_up == 0 || num_up > kRttMaxChannels || num_down > kRttMaxChannels) {
+    err = "RTT 控制块内容不合理 (up=" + std::to_string(num_up) +
+          ", down=" + std::to_string(num_down) + ")";
+    return false;
+  }
+  const std::uint32_t total = 24 + (num_up + num_down) * kRttBufDescSize;
+  if (!read_mem_bytes(found, cb, static_cast<int>(total), err)) {
+    err = "读 RTT 通道描述符失败 @" + hex32(found);
+    return false;
+  }
+
+  for (std::uint32_t i = 0; i < num_up; ++i) {
+    const std::uint8_t* d = cb + 24 + i * kRttBufDescSize;
+    RttChannel ch;
+    ch.index = static_cast<int>(i);
+    ch.up_addr = rd32(d + 4);
+    ch.up_size = rd32(d + 8);
+    const std::uint32_t name_ptr = rd32(d + 0);
+    if (name_ptr != 0) {
+      char name[40] = {0};
+      std::string name_err;
+      if (read_mem_bytes(name_ptr, reinterpret_cast<std::uint8_t*>(name),
+                         static_cast<int>(sizeof(name) - 1), name_err)) {
+        std::string s;
+        for (char c : name) {
+          if (c == '\0') break;
+          s.push_back((c >= 0x20 && c < 0x7f) ? c : '?');
+        }
+        ch.name = s;
+      }
+    }
+    if (ch.up_size == 0) continue;  // 没配缓冲区的通道固件里用不到
+    out.push_back(ch);
+  }
+
+  const std::uint32_t down_base = 24 + num_up * kRttBufDescSize;
+  for (std::uint32_t i = 0; i < num_down; ++i) {
+    const std::uint8_t* d = cb + down_base + i * kRttBufDescSize;
+    const std::uint32_t addr = rd32(d + 4);
+    const std::uint32_t size = rd32(d + 8);
+    for (RttChannel& ch : out) {
+      if (ch.index == static_cast<int>(i) && size != 0) {
+        ch.down_addr = addr;
+        ch.down_size = size;
+        break;
+      }
+    }
+  }
+
+  if (out.empty()) {
+    err = "RTT 控制块里没有可用的上行通道";
+    return false;
+  }
+  err.clear();
+  return true;
 }
 
 }  // namespace md

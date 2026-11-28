@@ -11,10 +11,22 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "platform.hpp"
 
 namespace md {
+
+// 目标板里的一个 RTT 通道（从 SEGGER_RTT_CB 里解析出来的）。
+// 大小/地址来自控制块，名字是固件里 SEGGER_RTT_ConfigUpBuffer 传的字符串。
+struct RttChannel {
+  int index = 0;
+  std::string name;
+  std::uint32_t up_addr = 0;    // 上行缓冲区地址（目标侧）
+  std::uint32_t up_size = 0;    // 上行缓冲区大小
+  std::uint32_t down_addr = 0;  // 下行缓冲区地址
+  std::uint32_t down_size = 0;
+};
 
 class JLinkDrv {
  public:
@@ -48,6 +60,13 @@ class JLinkDrv {
   int rtt_read(std::uint32_t channel, char* buf, int cap);
   int rtt_write(std::uint32_t channel, const char* buf, int len);
 
+  // 在目标 RAM 里找 SEGGER RTT 控制块（"SEGGER RTT" 魔数），解析出通道数、
+  // 名字和缓冲区地址。找得到就能给 UI 列出"固件到底开了哪几个通道"；找不到
+  // （比如固件把控制块放到了非常规位置）就退回"按通道号逐个试读"。
+  bool rtt_scan_channels(std::vector<RttChannel>& out, std::string& err);
+  // 扫描窗口（默认 0x20000000..0x20040000，覆盖常见 128~256KB SRAM）。
+  void set_rtt_scan_range(std::uint32_t begin, std::uint32_t end);
+
  private:
   bool exec(const char* cmd, std::string& err);
   bool exec_locked(const char* cmd, std::string& err);
@@ -56,6 +75,8 @@ class JLinkDrv {
   mutable std::recursive_mutex mu_;
   std::atomic<bool> loaded_{false};
   std::atomic<bool> open_{false};
+  std::uint32_t rtt_scan_begin_ = 0x20000000u;
+  std::uint32_t rtt_scan_end_ = 0x20040000u;
 
   // ---- jlinkarm.h 中的真实签名 ----
   using FnOpen = int (*)();

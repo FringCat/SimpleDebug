@@ -32,6 +32,8 @@
 #include "scope_ring.hpp"
 
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -384,7 +386,11 @@ public:
   JLinkDeviceDatabase devices;
 
   std::mutex rtt_mu;
-  std::string rtt_accum;
+  std::string rtt_accum;  // 兼容旧路径（未分通道时）
+  // 按通道缓存：monitor 线程写、UI 线程取，统一由 rtt_mu 保护。
+  std::array<std::string, 8> rtt_accum_ch;
+  // 当前要读哪几个通道（位掩码，bit i = 通道 i）。UI 改它，monitor 线程读它。
+  std::atomic<int> rtt_chan_mask{1};
 
   std::thread monitor_thread;
   std::atomic<bool> monitor_stop{false};
@@ -480,10 +486,19 @@ public:
     while (!monitor_stop.load()) {
       const auto t0 = clock::now();
       hss.poll();
-      const int n = jlink.rtt_read(0, buf, static_cast<int>(sizeof(buf) - 1));
-      if (n > 0) {
+      // 按启用位掩码逐通道读（bit i = 通道 i），按通道分别缓存，
+      // UI 侧再决定是混合显示（带 [chN] 前缀）还是只看某一个。
+      const int mask = rtt_chan_mask.load(std::memory_order_relaxed);
+      if (mask != 0) {
         std::lock_guard<std::mutex> lock(rtt_mu);
-        rtt_accum.append(buf, buf + n);
+        for (int ch = 0; ch < 8; ++ch) {
+          if ((mask & (1 << ch)) == 0) continue;
+          const int n = jlink.rtt_read(static_cast<std::uint32_t>(ch), buf,
+                                       static_cast<int>(sizeof(buf) - 1));
+          if (n > 0) {
+            rtt_accum_ch[static_cast<std::size_t>(ch)].append(buf, buf + n);
+          }
+        }
       }
       const auto elapsed = clock::now() - t0;
       if (elapsed < period) {
@@ -754,6 +769,63 @@ void section_header(const char* text) {
 void space(float h) {
   if (h > 0.0f) {
     ImGui::Dummy(ImVec2(0.0f, h));
+  }
+}
+
+// RTT 行首时间戳：[HH:MM:SS.mmm]
+std::string rtt_time_stamp() {
+  using namespace std::chrono;
+  const auto now = system_clock::now();
+  const auto ms = duration_cast<milliseconds>(now.time_since_epoch()) % 1000;
+  const std::time_t tt = system_clock::to_time_t(now);
+  std::tm tm_buf{};
+#if defined(_WIN32)
+  localtime_s(&tm_buf, &tt);
+#else
+  localtime_r(&tt, &tm_buf);
+#endif
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "[%02d:%02d:%02d.%03d]", tm_buf.tm_hour, tm_buf.tm_min,
+                tm_buf.tm_sec, static_cast<int>(ms.count()));
+  return buf;
+}
+
+// 把一段 RTT 数据追加到显示缓冲：可选行首时间戳、可选十六进制转储。
+// 十六进制模式下按 16 字节一行，方便看协议包里的字段边界。
+void append_rtt_chunk(std::string& dst, const std::string& chunk, bool ts, bool hex) {
+  if (chunk.empty()) return;
+  if (hex) {
+    static const char* kDigits = "0123456789ABCDEF";
+    bool line_start = dst.empty() || dst.back() == '\n';
+    std::size_t i = 0;
+    while (i < chunk.size()) {
+      if (line_start && ts) {
+        dst += rtt_time_stamp();
+        dst += ' ';
+      }
+      line_start = false;
+      const std::size_t n = std::min<std::size_t>(16, chunk.size() - i);
+      for (std::size_t k = 0; k < n; ++k) {
+        const unsigned char c = static_cast<unsigned char>(chunk[i + k]);
+        dst.push_back(kDigits[c >> 4]);
+        dst.push_back(kDigits[c & 0x0F]);
+        dst.push_back(' ');
+      }
+      dst.push_back('\n');
+      line_start = true;
+      i += n;
+    }
+    return;
+  }
+  bool line_start = dst.empty() || dst.back() == '\n';
+  for (char c : chunk) {
+    if (line_start && ts) {
+      dst += rtt_time_stamp();
+      dst += ' ';
+      line_start = false;
+    }
+    dst.push_back(c);
+    if (c == '\n') line_start = true;
   }
 }
 
@@ -1234,6 +1306,17 @@ void App::framebuffer_clear_color(float& r, float& g, float& b) const {
 
 bool App::init(GLFWwindow* window) {
   impl_ = new Impl();
+  // 没有硬件也能看 RTT 面板：SIMPLEDEBUG_FAKE_RTT=1 时假装扫到两个通道
+  // （配合 jlink_drv 里同名的假数据源，用来验证界面与显示选项）。
+  if (std::getenv("SIMPLEDEBUG_FAKE_RTT") != nullptr) {
+    // 演示/自测模式：没有探针也能把 RTT 面板跑起来（数据来自 jlink_drv 的假数据源）。
+    scan_rtt_channels();
+    state_ = State::Connected;
+    status_ = tr("state_connected");
+    impl_->monitor_stop = false;
+    impl_->monitor_thread = std::thread(&App::Impl::monitor_loop, impl_);
+    log_event("演示模式：RTT 数据来自内置假数据源（SIMPLEDEBUG_FAKE_RTT）");
+  }
   impl_->project_path = default_project_path(impl_->root);
   project_set_defaults(impl_->proj, impl_->root);
   // 生成的 .jlink 脚本放配置目录，不往被调试的工程里写文件。
@@ -1458,15 +1541,34 @@ void App::poll_backend() {
     }
   }
 
-  {
+  if (!rtt_paused_) {
     std::lock_guard<std::mutex> lock(impl_->rtt_mu);
-    if (!impl_->rtt_accum.empty()) {
-      rtt_text_ += impl_->rtt_accum;
-      if (rtt_text_.size() > 256 * 1024) {
-        rtt_text_.erase(0, rtt_text_.size() - 128 * 1024);
+    // 只有一个通道在收时不加前缀（大多数固件就一个 SEGGER_RTT_printf 通道），
+    // 多通道时才用 [chN] 区分，避免把文本搅乱。
+    int active = 0;
+    for (int ch = 0; ch < 8; ++ch) {
+      if (!impl_->rtt_accum_ch[static_cast<std::size_t>(ch)].empty()) ++active;
+    }
+    const int mask = impl_->rtt_chan_mask.load(std::memory_order_relaxed);
+    int enabled = 0;
+    for (int ch = 0; ch < 8; ++ch) {
+      if (mask & (1 << ch)) ++enabled;
+    }
+    const bool need_prefix = enabled > 1;
+    for (int ch = 0; ch < 8; ++ch) {
+      std::string& src = impl_->rtt_accum_ch[static_cast<std::size_t>(ch)];
+      if (src.empty()) continue;
+      std::string chunk;
+      if (need_prefix) {
+        chunk = "[ch" + std::to_string(ch) + "] ";
       }
-      impl_->rtt_accum.clear();
+      chunk += src;
+      append_rtt_chunk(rtt_text_, chunk, rtt_timestamp_, rtt_hex_);
+      src.clear();
       ++rtt_revision_;
+    }
+    if (rtt_text_.size() > 256 * 1024) {
+      rtt_text_.erase(0, rtt_text_.size() - 128 * 1024);
     }
   }
 }
@@ -1675,6 +1777,9 @@ void App::poll_worker() {
       state_ = State::Connected;
       status_ = tr("state_connected");
       log_event(status_);
+      // 连上就顺便把固件里开了哪几个 RTT 通道捞出来（RAM 里找 "SEGGER RTT"），
+      // 用户不用再去猜通道号。
+      scan_rtt_channels();
     } else {
       state_ = State::Disconnected;
       status_ = msg.empty() ? tr("state_disconnected") : msg;
@@ -1692,6 +1797,34 @@ void App::poll_worker() {
       log_event(msg.empty() ? tr("device_list_fail") : msg);
     }
   }
+}
+
+void App::scan_rtt_channels() {
+  std::string err;
+  std::vector<md::RttChannel> chans;
+  if (impl_->jlink.rtt_scan_channels(chans, err)) {
+    rtt_channels_ = chans;
+    rtt_chan_on_.fill(false);
+    int mask = 0;
+    for (std::size_t i = 0; i < rtt_channels_.size() && i < rtt_chan_on_.size(); ++i) {
+      rtt_chan_on_[i] = true;
+      if (rtt_channels_[i].index >= 0 && rtt_channels_[i].index < 8) {
+        mask |= (1 << rtt_channels_[i].index);
+      }
+    }
+    impl_->rtt_chan_mask.store(mask);
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), tr("rtt_channels_found"),
+                  static_cast<int>(rtt_channels_.size()));
+    log_event(buf);
+  } else {
+    rtt_channels_.clear();
+    rtt_chan_on_.fill(false);
+    rtt_chan_on_[0] = true;
+    impl_->rtt_chan_mask.store(1);
+    log_event(std::string(tr("rtt_channels_scan_failed")) + " " + err);
+  }
+  rtt_chan_ready_ = true;
 }
 
 void App::sync_ui_from_project() {
@@ -2730,12 +2863,14 @@ void App::draw_rtt_panel() {
   const float gap = style.ItemSpacing.x;
   const float row_w = avail.x;
   const float btn_h = 26.0f;
-  // 底部两行：过滤框 + 发送框，高度必须两行都算进去。
-  const float footer_h = ImGui::GetFrameHeight() * 2.0f + style.ItemSpacing.y * 3.0f + 4.0f;
+  // 底部 2~3 行：过滤框 + 发送框（+ 多通道时的发送通道选择）。
+  const int footer_rows = rtt_channels_.size() > 1 ? 3 : 2;
+  const float footer_h = ImGui::GetFrameHeight() * static_cast<float>(footer_rows) +
+                         style.ItemSpacing.y * static_cast<float>(footer_rows + 1) + 4.0f;
 
   // 标题 + 右侧图标按钮（和日志面板保持同一套排版）
   const float icon_btn_w = ImGui::GetFrameHeight() + 10.0f;
-  const float total_w = icon_btn_w * 2.0f + gap;
+  const float total_w = icon_btn_w * 3.0f + gap * 2.0f;
   ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text_muted);
   ImGui::TextUnformatted("RTT");
   ImGui::PopStyleColor();
@@ -2760,6 +2895,58 @@ void App::draw_rtt_panel() {
     if (ImGui::IsItemHovered()) {
       ImGui::SetTooltip("%s", tr("rtt_save"));
     }
+    ImGui::SameLine(0.0f, gap);
+    if (secondary_button("##rtt_opts", ImVec2(icon_btn_w, ImGui::GetFrameHeight()), Icon::Chart)) {
+      ImGui::OpenPopup("###rtt_opts_popup");
+    }
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("%s", tr("rtt_options"));
+    }
+  }
+
+  // 显示选项：时间戳 / 十六进制 / 暂停 / 重新扫描通道
+  if (ImGui::BeginPopup("###rtt_opts_popup")) {
+    ImGui::TextDisabled("%s", tr("rtt_options"));
+    ImGui::Separator();
+    // 用 Checkbox 而不是 MenuItem：MenuItem 点一下就关掉 popup，想同时开
+    // "时间戳 + 十六进制" 得反复打开菜单，很别扭。
+    if (ImGui::Checkbox(tr("rtt_timestamps"), &rtt_timestamp_)) {
+      ++rtt_revision_;  // 切模式后重新切行，历史行不需要重排
+    }
+    if (ImGui::Checkbox(tr("rtt_hex"), &rtt_hex_)) {
+      ++rtt_revision_;
+    }
+    ImGui::Checkbox(tr("rtt_pause"), &rtt_paused_);
+    ImGui::Separator();
+    if (ImGui::MenuItem(tr("rtt_rescan"), nullptr, false, impl_->jlink.is_open())) {
+      scan_rtt_channels();
+    }
+    ImGui::EndPopup();
+  }
+
+  // 通道开关：自动扫描到的 RTT 通道，勾上就收。只有一个通道时这行没意义，省掉。
+  if (rtt_channels_.size() > 1) {
+    ImGui::TextDisabled("%s", tr("rtt_channel"));
+    int mask = 0;
+    for (std::size_t i = 0; i < rtt_channels_.size() && i < rtt_chan_on_.size(); ++i) {
+      ImGui::SameLine();
+      ImGui::PushID(static_cast<int>(i));
+      bool on = rtt_chan_on_[i];
+      char label[64];
+      std::snprintf(label, sizeof(label), "%d", rtt_channels_[i].index);
+      if (ImGui::Checkbox(label, &on)) {
+        rtt_chan_on_[i] = on;
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s  (%u B up)", rtt_channels_[i].name.c_str(),
+                          static_cast<unsigned>(rtt_channels_[i].up_size));
+      }
+      if (rtt_chan_on_[i] && rtt_channels_[i].index >= 0 && rtt_channels_[i].index < 8) {
+        mask |= (1 << rtt_channels_[i].index);
+      }
+      ImGui::PopID();
+    }
+    impl_->rtt_chan_mask.store(mask);
   }
 
   const std::string shown = filtered_rtt_text();
@@ -2830,21 +3017,42 @@ void App::draw_rtt_panel() {
   ImGui::PopFont();
 
   if (footer_fits) {
-  ImGui::SetCursorPosY(footer_top);
-  ImGui::TextDisabled("%s", tr("rtt_filter"));
-  ImGui::SetNextItemWidth(-1.0f);
-  ImGui::InputTextWithHint("##rtt_filter", tr("rtt_filter_hint"), rtt_filter_,
-                           sizeof(rtt_filter_));
-
-  draw_input_with_button(
-      "##rtt_in", rtt_input_, sizeof(rtt_input_), tr("send"), "send",
-      [this]() {
-        std::string s = rtt_input_;
-        s.push_back('\n');
-        impl_->jlink.rtt_write(0, s.c_str(), static_cast<int>(s.size()));
-        rtt_input_[0] = '\0';
-      },
-      tr("rtt_send_hint"));
+    ImGui::SetCursorPosY(footer_top);
+    // 多通道时先选发送目标（下行通道），否则默认 0 号。
+    if (rtt_channels_.size() > 1) {
+      ImGui::TextDisabled("%s", tr("rtt_send_channel"));
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(-1.0f);
+      char cur[32];
+      std::snprintf(cur, sizeof(cur), "%d", rtt_tx_chan_);
+      if (ImGui::BeginCombo("##rtt_tx_chan", cur, ImGuiComboFlags_HeightSmall)) {
+        for (std::size_t i = 0; i < rtt_channels_.size(); ++i) {
+          const int idx = rtt_channels_[i].index;
+          char item[96];
+          std::snprintf(item, sizeof(item), "%d  %s", idx, rtt_channels_[i].name.c_str());
+          const bool sel = (idx == rtt_tx_chan_);
+          if (ImGui::Selectable(item, sel)) {
+            rtt_tx_chan_ = idx;
+          }
+          if (sel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+      }
+    }
+    ImGui::TextDisabled("%s", tr("rtt_filter"));
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##rtt_filter", tr("rtt_filter_hint"), rtt_filter_,
+                             sizeof(rtt_filter_));
+    draw_input_with_button(
+        "##rtt_in", rtt_input_, sizeof(rtt_input_), tr("send"), "send",
+        [this]() {
+          std::string s = rtt_input_;
+          s.push_back('\n');
+          impl_->jlink.rtt_write(static_cast<std::uint32_t>(rtt_tx_chan_), s.c_str(),
+                                 static_cast<int>(s.size()));
+          rtt_input_[0] = '\0';
+        },
+        tr("rtt_send_hint"));
   }
 }
 
