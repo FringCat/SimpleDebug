@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -15,7 +16,10 @@ int main(int argc, char** argv) {
   const char* elf_path = (argc > 1) ? argv[1] : "build/Release/x1.elf";
 
   md::JLinkDrv jlink;
-  md::ScopeRing ring;
+  // ScopeRing 内联 24 x 16384 个 float（约 1.5 MB），放栈上在 Windows 默认 1 MB
+  // 栈上会直接 overflow，必须走堆。
+  auto ring_owner = std::make_unique<md::ScopeRing>();
+  md::ScopeRing& ring = *ring_owner;
   std::string err;
 
   std::puts("load");

@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <fstream>
 
+#include "platform.hpp"
+
 namespace md {
 
 namespace {
@@ -56,12 +58,11 @@ bool contains_insensitive(const std::string& hay, const std::string& needle_lowe
 
 }  // namespace
 
+// 器件列表缓存放在应用自己的配置目录，不要往用户工程里写 .cache/：
+// 之前落在 <repo>/.cache 下，会污染被调试的固件仓库（还会被 git status 带出来）。
 std::filesystem::path JLinkDeviceDatabase::default_cache_path(
     const std::filesystem::path& repo_root) {
-  if (std::filesystem::exists(repo_root / "tool")) {
-    return repo_root / "tool/.cache/jlink_devices.txt";
-  }
-  return repo_root / ".cache/jlink_devices.txt";
+  return config_dir(repo_root) / "jlink_devices.txt";
 }
 
 bool JLinkDeviceDatabase::load_cache(const std::filesystem::path& path,
@@ -105,19 +106,24 @@ bool JLinkDeviceDatabase::export_from_jlink(const std::filesystem::path& cache_p
     script << "exit\n";
   }
 
-  const std::string cmd =
-      "JLinkExe -nogui 1 -CommanderScript \"" + script_path.string() + "\" 2>&1";
-  FILE* pipe = popen(cmd.c_str(), "r");
-  if (!pipe) {
-    err = "failed to run JLinkExe (is /opt/SEGGER/JLink on PATH?)";
+  const std::filesystem::path exe = find_jlink_executable();
+  if (exe.empty()) {
+    err = std::string("找不到 ") + jlink_exe_name() +
+          "（Windows 默认在 C:\\Program Files\\SEGGER\\JLink，"
+          "Linux 默认在 /opt/SEGGER/JLink）";
     return false;
   }
-  std::array<char, 256> drain{};
-  while (fgets(drain.data(), static_cast<int>(drain.size()), pipe) != nullptr) {
+
+  std::string run_err;
+  const ProcessResult proc = run_process(
+      exe.string(), {"-nogui", "1", "-CommanderScript", script_path.string()},
+      cache_path.parent_path(), nullptr, run_err);
+  if (!proc.started) {
+    err = "failed to run " + std::string(jlink_exe_name()) + ": " + run_err;
+    return false;
   }
-  const int code = pclose(pipe);
   if (!std::filesystem::exists(cache_path)) {
-    err = "JLink ExpDevList failed (exit " + std::to_string(code) + ")";
+    err = "JLink ExpDevList failed (exit " + std::to_string(proc.exit_code) + ")";
     return false;
   }
   return load_cache(cache_path, err);

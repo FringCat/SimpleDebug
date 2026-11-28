@@ -1,11 +1,25 @@
 #include "file_dialog.hpp"
 
+#include "platform.hpp"
+
 #include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <commdlg.h>
+#endif
 
 #if defined(__linux__)
 #include <sys/wait.h>
@@ -15,6 +29,8 @@ namespace md {
 
 namespace {
 
+// 以下 shell 相关工具只在 POSIX 分支使用；Windows 用 Win32 对话框，不引 popen。
+#if !defined(_WIN32)
 std::string shell_quote(const std::string& s) {
   std::string out = "'";
   for (char c : s) {
@@ -141,6 +157,7 @@ FilePickResult run_shell_picker(const std::string& inner_cmd, std::filesystem::p
   out = path;
   return FilePickResult::Selected;
 }
+#endif  // !_WIN32
 
 #if defined(__linux__)
 FilePickResult pick_with_zenity(const char* title, const char* filter_desc,
@@ -181,6 +198,111 @@ FilePickResult pick_with_kdialog(const char* title, const char* pattern,
 }
 #endif
 
+#if defined(_WIN32)
+
+std::wstring widen_utf8(const std::string& s) {
+  if (s.empty()) return std::wstring();
+  const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()),
+                                    nullptr, 0);
+  if (n <= 0) return std::wstring();
+  std::wstring w(static_cast<std::size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &w[0], n);
+  return w;
+}
+
+// Windows 原生"打开文件"对话框。返回 Selected/Cancelled/Failed，语义与 Linux 分支一致。
+FilePickResult pick_with_win32(const char* title, const char* filter_desc,
+                               const char* pattern, const std::filesystem::path& start_dir,
+                               std::filesystem::path& out, std::string& err) {
+  // 过滤器是双 NUL 结尾的宽字符串："描述\0模式\0描述\0模式\0\0"
+  std::wstring filter = widen_utf8(std::string(filter_desc) + " (" + pattern + ")");
+  filter.push_back(L'\0');
+  filter += widen_utf8(pattern);
+  filter.push_back(L'\0');
+  filter += L"所有文件 (*.*)";
+  filter.push_back(L'\0');
+  filter += L"*.*";
+  filter.push_back(L'\0');
+  filter.push_back(L'\0');
+
+  // 起始位置的处理必须小心：把"目录"塞进 lpstrFile 会让对话框把最后一级当文件名，
+  // 目录名带尾反斜杠（相对路径、`--root D:\foo\` 都很常见）就直接
+  // FNERR_INVALIDFILENAME(0x3002)，而且什么都不弹。
+  // 正确做法：目录走 lpstrInitialDir，lpstrFile 只留给"当前已选文件名"。
+  std::wstring initial_dir;
+  std::wstring initial_name;
+  if (!start_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::path absolute = std::filesystem::weakly_canonical(start_dir, ec);
+    if (ec) absolute = start_dir;
+    std::filesystem::path dir = absolute;
+    if (!std::filesystem::is_directory(dir, ec)) {
+      initial_name = dir.filename().wstring();
+      dir = dir.parent_path();
+    }
+    // 逐级回退到第一个真实存在的目录，避免把不存在/相对路径交给对话框。
+    for (int depth = 0; depth < 16 && !dir.empty(); ++depth) {
+      if (std::filesystem::is_directory(dir, ec)) break;
+      initial_name.clear();
+      dir = dir.parent_path();
+    }
+    if (std::filesystem::is_directory(dir, ec)) initial_dir = dir.wstring();
+    // 文件名里如果混进路径分隔符或通配符，丢掉它，别把非法内容递给对话框。
+    if (!initial_name.empty() &&
+        initial_name.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos) {
+      initial_name.clear();
+    }
+  }
+
+  wchar_t buffer[4096] = {0};
+  if (!initial_name.empty()) {
+    const std::size_t n = (std::min)(initial_name.size(), static_cast<std::size_t>(4000));
+    for (std::size_t i = 0; i < n; ++i) buffer[i] = initial_name[i];
+    buffer[n] = L'\0';
+  }
+
+  // 注意：lpstrTitle / lpstrDefExt 指向的字符串必须活到 GetOpenFileNameW 返回之后，
+  // 所以这里先落到局部变量，绝不能直接传临时对象的 c_str()。
+  const std::wstring title_w = widen_utf8(title);
+  std::wstring ext = widen_utf8(pattern);
+  if (!ext.empty() && ext[0] == L'*' && ext.size() > 1) ext.erase(0, 1);
+  if (!ext.empty() && ext[0] == L'.') ext.erase(0, 1);
+
+  OPENFILENAMEW ofn{};
+  ofn.lStructSize = sizeof(ofn);
+  ofn.hwndOwner = nullptr;
+  ofn.lpstrFilter = filter.c_str();
+  ofn.lpstrFile = buffer;
+  ofn.nMaxFile = static_cast<DWORD>(std::size(buffer));
+  ofn.lpstrInitialDir = initial_dir.empty() ? nullptr : initial_dir.c_str();
+  ofn.lpstrTitle = title_w.c_str();
+  ofn.lpstrDefExt = ext.c_str();
+  ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+
+  if (!GetOpenFileNameW(&ofn)) {
+    const DWORD code = CommDlgExtendedError();
+    if (code == 0) {
+      return FilePickResult::Cancelled;  // 用户按了取消
+    }
+    char msg[64];
+    std::snprintf(msg, sizeof(msg), "GetOpenFileName failed (CommDlgExtendedError=0x%lX)",
+                  static_cast<unsigned long>(code));
+    err = msg;
+    return FilePickResult::Failed;
+  }
+
+  out = std::filesystem::path(buffer);
+  if (out.empty()) return FilePickResult::Cancelled;
+  std::error_code ec;
+  if (!std::filesystem::exists(out, ec)) {
+    err = "file not found: " + display_path(out);
+    return FilePickResult::Failed;
+  }
+  return FilePickResult::Selected;
+}
+
+#endif
+
 FilePickResult pick_file(const char* title, const char* filter_desc, const char* pattern,
                          const std::filesystem::path& start_dir,
                          std::filesystem::path& out, std::string& err) {
@@ -199,6 +321,8 @@ FilePickResult pick_file(const char* title, const char* filter_desc, const char*
   (void)pattern;
   (void)start_dir;
   return run_shell_picker(cmd.str(), out, err);
+#elif defined(_WIN32)
+  return pick_with_win32(title, filter_desc, pattern, start_dir, out, err);
 #else
   (void)title;
   (void)filter_desc;
@@ -209,26 +333,144 @@ FilePickResult pick_file(const char* title, const char* filter_desc, const char*
 #endif
 }
 
-std::filesystem::path default_hex_dir(const std::filesystem::path& repo) {
-  const auto d = repo / "build/Release";
-  if (std::filesystem::is_directory(d)) {
-    return d;
+std::filesystem::path default_hex_dir(const std::filesystem::path& repo,
+                                      const std::filesystem::path& current) {
+  std::error_code ec;
+  if (!current.empty()) {
+    auto dir = current;
+    if (!std::filesystem::is_directory(dir, ec)) {
+      dir = dir.parent_path();
+    }
+    if (!dir.empty() && std::filesystem::is_directory(dir, ec)) {
+      return dir;
+    }
   }
-  return repo;
+  // 没有现成路径时，从工程目录开始——绝不能落在程序自己的 build\Release 里。
+  const auto build = repo / "build";
+  if (std::filesystem::is_directory(build, ec)) {
+    return build;
+  }
+  if (std::filesystem::is_directory(repo, ec)) {
+    return repo;
+  }
+  return std::filesystem::current_path(ec);
 }
 
 }  // namespace
 
 FilePickResult pick_hex_file(std::filesystem::path& out, std::string& err,
-                             const std::filesystem::path& repo_root) {
-  return pick_file("Select HEX file", "HEX files", "*.hex", default_hex_dir(repo_root),
-                   out, err);
+                             const std::filesystem::path& repo_root,
+                             const std::filesystem::path& current, const char* title) {
+  return pick_file(title != nullptr ? title : "Select HEX file", "HEX files", "*.hex",
+                   default_hex_dir(repo_root, current), out, err);
 }
 
 FilePickResult pick_elf_file(std::filesystem::path& out, std::string& err,
-                             const std::filesystem::path& repo_root) {
-  return pick_file("Select ELF file", "ELF files", "*.elf", default_hex_dir(repo_root),
-                   out, err);
+                             const std::filesystem::path& repo_root,
+                             const std::filesystem::path& current, const char* title) {
+  return pick_file(title != nullptr ? title : "Select ELF file", "ELF files", "*.elf",
+                   default_hex_dir(repo_root, current), out, err);
+}
+
+#if defined(_WIN32)
+namespace {
+
+bool save_with_win32(std::filesystem::path& out, const char* default_name,
+                     const std::filesystem::path& base_dir, const char* title,
+                     const char* pattern, const char* ext, const char* filter_desc,
+                     std::string& err) {
+  std::wstring filter = widen_utf8(std::string(filter_desc) + " (" + pattern + ")");
+  filter.push_back(L'\0');
+  filter += widen_utf8(pattern);
+  filter.push_back(L'\0');
+  filter += L"所有文件 (*.*)";
+  filter.push_back(L'\0');
+  filter += L"*.*";
+  filter.push_back(L'\0');
+  filter.push_back(L'\0');
+
+  std::wstring initial_dir;
+  {
+    std::error_code ec;
+    auto dir = base_dir;
+    for (int depth = 0; depth < 16 && !dir.empty(); ++depth) {
+      if (std::filesystem::is_directory(dir, ec)) break;
+      dir = dir.parent_path();
+    }
+    if (std::filesystem::is_directory(dir, ec)) initial_dir = dir.wstring();
+  }
+
+  wchar_t buffer[4096] = {0};
+  const std::wstring name = widen_utf8(default_name != nullptr ? default_name : "");
+  const std::size_t n = (std::min)(name.size(), static_cast<std::size_t>(4000));
+  for (std::size_t i = 0; i < n; ++i) buffer[i] = name[i];
+  buffer[n] = L'\0';
+
+  const std::wstring title_w = widen_utf8(title != nullptr ? title : "Save");
+  const std::wstring ext_w = widen_utf8(ext != nullptr ? ext : "");
+
+  OPENFILENAMEW ofn{};
+  ofn.lStructSize = sizeof(ofn);
+  ofn.hwndOwner = nullptr;
+  ofn.lpstrFilter = filter.c_str();
+  ofn.lpstrFile = buffer;
+  ofn.nMaxFile = static_cast<DWORD>(std::size(buffer));
+  ofn.lpstrInitialDir = initial_dir.empty() ? nullptr : initial_dir.c_str();
+  ofn.lpstrTitle = title_w.c_str();
+  ofn.lpstrDefExt = ext_w.empty() ? nullptr : ext_w.c_str();
+  ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+
+  if (!GetSaveFileNameW(&ofn)) {
+    const DWORD code = CommDlgExtendedError();
+    if (code == 0) {
+      return false;  // 用户取消
+    }
+    char msg[64];
+    std::snprintf(msg, sizeof(msg), "GetSaveFileName failed (CommDlgExtendedError=0x%lX)",
+                  static_cast<unsigned long>(code));
+    err = msg;
+    return false;
+  }
+  out = std::filesystem::path(buffer);
+  return !out.empty();
+}
+
+}  // namespace
+#endif
+
+bool save_text_file_dialog(std::filesystem::path& out, const char* default_name,
+                           const std::filesystem::path& base_dir, const char* title,
+                           const char* pattern, const char* ext, const char* filter_desc) {
+  std::string err;
+  (void)err;
+#if defined(_WIN32)
+  return save_with_win32(out, default_name, base_dir, title, pattern, ext, filter_desc, err);
+#elif defined(__linux__)
+  std::ostringstream cmd;
+  cmd << "zenity --file-selection --save --confirm-overwrite --title="
+      << shell_quote(title != nullptr ? title : "Save");
+  if (default_name != nullptr) {
+    std::string hint = base_dir.empty() ? std::string(default_name)
+                                        : (base_dir / default_name).string();
+    cmd << " --filename=" << shell_quote(hint);
+  }
+  if (pattern != nullptr) {
+    cmd << " --file-filter=" << shell_quote(std::string(filter_desc != nullptr ? filter_desc
+                                                                            : "files") +
+                                            " | " + pattern);
+  }
+  const FilePickResult r = run_shell_picker(cmd.str(), out, err);
+  return r == FilePickResult::Selected;
+#else
+  (void)out;
+  (void)default_name;
+  (void)base_dir;
+  (void)title;
+  (void)pattern;
+  (void)ext;
+  (void)filter_desc;
+  return false;
+#endif
 }
 
 std::string path_for_project(const std::filesystem::path& path,

@@ -1,5 +1,8 @@
 build/
 build-deb/
+.smoke/
+third_party/*
+!third_party/.gitkeep
 dist/
 .cache/
 simple_debug.ini
@@ -14,3 +17,6 @@ motor_debug_scope.csv
 __pycache__/
 *.pyc
 .pytest_cache/
+# 运行期导出的日志
+simple_debug_log_*.txt
+scripts/.motor_*

@@ -98,6 +98,32 @@ cmake --build tool/build -j$(nproc)
 
 在任意嵌入式工程仓库根目录或 `tool/` 下运行均可（自动查找 `debug/flash.jlink`）。
 
+### Windows（MSVC / Visual Studio 2022）
+
+前置：
+
+- Visual Studio 2022，勾选「使用 C++ 的桌面开发」（MSVC + Windows SDK）。
+- CMake ≥ 3.20（VS 自带或独立安装均可）。
+- `third_party/` 放仓库根目录（见上表；imgui 必须用 **`v1.91.6-docking`**，1.92+ 改了 `TabActive`/`TexDesiredWidth`，编译不过）。
+- SEGGER J-Link 已安装（默认 `C:\Program Files\SEGGER\JLink`）。程序会自动在 `%ProgramFiles%\SEGGER\*` 下找 `JLink.exe` 和 `JLink_x64.dll`。
+
+```bat
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+build\Release\simple_debug.exe --root D:\path\to\your-firmware-repo
+```
+
+也可以直接双击 exe：它在 **当前目录及其上级**找仓库根（`scripts/elf_vars.py`、`debug/flash.jlink`、`third_party/imgui/imgui.cpp` 任一存在即可），找不到就退化成当前目录。
+
+工程里没填 HEX/ELF 时，程序会去 `<root>/build` 下**递归找最新修改的 `.hex` / `.elf` 自动预填**（`--root` 指向固件仓库即可直接点"连接"）。想换固件版本就重新点"浏览"选，或者删掉工程文件里的 `hex=`/`elf=` 两行让它重新发现。
+
+注意事项：
+
+- 布局/INI 默认写在 `<仓库>/tool/simple_debug.ini`；仓库不可写时自动落到 `%APPDATA%\SimpleDebug\simple_debug.ini`。
+- ELF 变量表已经完全内置解析（DWARF + 符号表），**Windows 上不需要 python**，也不需要 `arm-none-eabi-*` 工具链。解析器在真实固件上的回归结果见 [`docs/validation-dwarf.md`](docs/validation-dwarf.md)（VESC 固件 1904 个变量与 python 参考实现逐行一致）。
+- 无头自检：`build\Release\hss_smoke_test.exe build\Release\x1.elf`，期望输出 `PASS`。
+- `readmem_probe` 是 Linux 下的 dlopen 探针，Windows 不构建。
+
 ### 器件列表（类似 J-Flash）
 
 首次使用在 **连接** / **烧录** 面板点击 **「从 J-Link 导入器件列表」**（需已安装 `JLinkExe`）。列表缓存于 `tool/.cache/jlink_devices.txt`，之后启动自动加载。在搜索框输入厂商或型号（如 `STM32G474`）后从下拉框选择；也可点 **刷新器件列表** 以匹配当前 J-Link 版本。
@@ -136,3 +162,11 @@ JLinkExe -nogui 1 -CommanderScript debug/flash.jlink
 - 拖标题栏可停靠/拆分/合并；拖出主区域可浮动；支持折叠（最小化）与调整大小
 - 布局自动保存到 `tool/simple_debug.ini`（或运行目录下的 `simple_debug.ini`）
 - 菜单 **视图** 可显示/隐藏各窗口，**重置布局** 恢复默认分栏
+## Windows 版说明（2026-11-28）
+
+- 构建：`cmake -S . -B build -G "Visual Studio 17 2022" -A x64` + `cmake --build build --config Release`
+- 默认 WIN32 子系统（无控制台窗口）；排错时加 `-DSD_CONSOLE=ON` 保留控制台
+- 界面已重写：深/浅主题、中/英双语、卡片式面板、等宽日志（中文不乱码）
+- 配置与缓存统一放 `%APPDATA%\SimpleDebug\`（布局 ini、`ui.cfg` 主题语言、器件缓存、临时烧录脚本）
+- 详细说明与“无硬件自测结果”见 [docs/windows-ui-and-tests.md](docs/windows-ui-and-tests.md)
+- 与 Ozone 的差距及补齐路线见 [docs/roadmap-ozone-parity.md](docs/roadmap-ozone-parity.md)

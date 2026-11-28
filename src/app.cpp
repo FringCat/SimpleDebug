@@ -27,6 +27,7 @@
 #include "i18n.hpp"
 #include "jlink_devices.hpp"
 #include "jlink_drv.hpp"
+#include "platform.hpp"
 #include "project.hpp"
 #include "scope_ring.hpp"
 
@@ -38,15 +39,36 @@
 namespace md {
 
 namespace {
+// --root 指定的仓库根目录；空表示自动推断。
+std::filesystem::path g_root_hint;
+
+// 判断一个目录像不像源码仓库（有脚本 / 构建产物 / CMake 工程）。
+bool looks_like_repo(const std::filesystem::path& p) {
+  std::error_code ec;
+  return std::filesystem::exists(p / "scripts" / "elf_vars.py", ec) ||
+         std::filesystem::exists(p / "debug" / "flash.jlink", ec) ||
+         std::filesystem::exists(p / "third_party" / "imgui" / "imgui.cpp", ec);
+}
+
 std::filesystem::path repo_root() {
-  auto p = std::filesystem::current_path();
-  if (std::filesystem::exists(p / "debug" / "flash.jlink")) {
-    return p;
+  if (!g_root_hint.empty()) {
+    return g_root_hint;
   }
-  if (std::filesystem::exists(p.parent_path() / "debug" / "flash.jlink")) {
-    return p.parent_path();
+  std::error_code ec;
+  const std::filesystem::path cwd = std::filesystem::current_path(ec);
+  if (!ec) {
+    if (looks_like_repo(cwd)) return cwd;
+    if (looks_like_repo(cwd.parent_path())) return cwd.parent_path();
   }
-  return p.parent_path().parent_path();
+  // 从安装位置（例如 build/bin）逐级向上找，避免"靠启动目录猜"。
+  std::filesystem::path dir = program_dir();
+  for (int i = 0; i < 5 && !dir.empty(); ++i) {
+    if (looks_like_repo(dir)) return dir;
+    const std::filesystem::path parent = dir.parent_path();
+    if (parent.empty() || parent == dir) break;
+    dir = parent;
+  }
+  return ec ? std::filesystem::path() : cwd;
 }
 
 constexpr float kScopeFollowXSpanDefault = 1000.0f;
@@ -83,10 +105,18 @@ void labeled_input_text(const char* label, const char* id, char* buf,
   ImGui::InputText(id, buf, buf_size);
 }
 
-void labeled_input_int(const char* label, const char* id, int* value) {
+// step / fast_step 必须显式给：ImGui::InputInt 默认 step = 1，速度 4000kHz 想改到
+// 8000 就得点 4000 次（旧版就是这个坑）。
+void labeled_input_int(const char* label, const char* id, int* value, int step = 100,
+                       int fast_step = 1000, const char* hint = nullptr) {
   ImGui::TextUnformatted(label);
   ImGui::SetNextItemWidth(-1.0f);
-  ImGui::InputInt(id, value);
+  ImGui::PushID(id);
+  ImGui::InputInt("##v", value, step, fast_step);
+  if (hint != nullptr && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+    ImGui::SetTooltip("%s", hint);
+  }
+  ImGui::PopID();
 }
 
 void labeled_path_with_browse(
@@ -163,22 +193,24 @@ void draw_checkbox_row_3(const char* l0, bool* v0, const char* l1, bool* v1,
 void draw_input_with_button(const char* input_id, char* input_buf,
                             std::size_t input_cap, const char* button_label,
                             const char* button_id,
-                            const std::function<void()>& on_button) {
+                            const std::function<void()>& on_button,
+                            const char* hint = nullptr) {
   const float gap = ImGui::GetStyle().ItemSpacing.x;
   const float row_w = ImGui::GetContentRegionAvail().x;
   const ImVec2 btn_sz = text_button_size(button_label, 52.0f);
   const float btn_h = ImGui::GetFrameHeight();
+  const char* placeholder = hint != nullptr ? hint : "";
 
   if (row_w < btn_sz.x + gap + 80.0f) {
     ImGui::SetNextItemWidth(-1.0f);
-    ImGui::InputText(input_id, input_buf, input_cap);
+    ImGui::InputTextWithHint(input_id, placeholder, input_buf, input_cap);
     if (ImGui::Button(button_label, ImVec2(-1.0f, btn_h))) {
       on_button();
     }
     return;
   }
   ImGui::SetNextItemWidth(row_w - btn_sz.x - gap);
-  ImGui::InputText(input_id, input_buf, input_cap);
+  ImGui::InputTextWithHint(input_id, placeholder, input_buf, input_cap);
   ImGui::SameLine(0.0f, gap);
   ImGui::PushID(button_id);
   if (ImGui::Button(button_label, btn_sz)) {
@@ -186,6 +218,12 @@ void draw_input_with_button(const char* input_id, char* input_buf,
   }
   ImGui::PopID();
 }
+
+// 字体 token：正文 15、标题 18、等宽 14.25、辅助 13（提示/空状态/表头）。
+// 只在这里定义尺寸与加载，界面代码里一律 PushFont(g_font_xxx)，不写字号。
+ImFont* g_font_title = nullptr;
+ImFont* g_font_mono = nullptr;
+ImFont* g_font_small = nullptr;
 
 // ImGui 默认字体无 CJK。glyph_ranges 须指向静态/持久内存（图集在 Init 时才 Build）。
 void load_ui_fonts(float ui_scale) {
@@ -196,19 +234,49 @@ void load_ui_fonts(float ui_scale) {
 
   struct FontCand {
     const char* path;
-    int font_no;  // NotoSansCJK TTC: 2 = SC
+    int font_no;  // TTC 里的 face 索引（NotoSansCJK: 2 = SC）
   };
   static const FontCand kFonts[] = {
+#if defined(_WIN32)
+      // 字体路径写死会踩坑：不同 Windows 版本装的 CJK 字体不一样，这里按常见程度排序。
+      {"C:\\Windows\\Fonts\\msyh.ttc", 0},    // 微软雅黑（Win7+）
+      {"C:\\Windows\\Fonts\\msyh.ttf", 0},    // 老版雅黑
+      {"C:\\Windows\\Fonts\\Deng.ttf", 0},    // 等线（Win10+）
+      {"C:\\Windows\\Fonts\\simhei.ttf", 0},  // 黑体
+      {"C:\\Windows\\Fonts\\simsun.ttc", 0},  // 宋体
+#elif defined(__APPLE__)
+      {"/System/Library/Fonts/PingFang.ttc", 0},
+      {"/System/Library/Fonts/STHeiti Light.ttc", 0},
+      {"/Library/Fonts/Arial Unicode.ttf", 0},
+#else
       {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2},
       {"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 2},
       {"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2},
       {"/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", 0},
       {"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0},
       {"/usr/share/fonts/truetype/arphic/uming.ttc", 0},
+#endif
+  };
+
+  // 等宽字体：日志和 RTT 文本要用，只带 ASCII 就够（省图集，加载也快）。
+  static const ImWchar kAsciiGlyphs[] = {0x20, 0x7E, 0};
+  static const FontCand kMonoFonts[] = {
+#if defined(_WIN32)
+      {"C:\\Windows\\Fonts\\consola.ttf", 0},
+      {"C:\\Windows\\Fonts\\cour.ttf", 0},
+#elif defined(__APPLE__)
+      {"/System/Library/Fonts/Menlo.ttc", 0},
+#else
+      {"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0},
+      {"/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", 0},
+#endif
   };
 
   io.Fonts->Clear();
   io.Fonts->TexDesiredWidth = 8192;
+  g_font_title = nullptr;
+  g_font_mono = nullptr;
+  g_font_small = nullptr;
 
   for (const FontCand& cand : kFonts) {
     if (!std::filesystem::exists(cand.path)) {
@@ -228,6 +296,53 @@ void load_ui_fonts(float ui_scale) {
     merge.FontNo = cand.font_no;
     io.Fonts->AddFontFromFileTTF(cand.path, font_size, &merge, kBrowseGlyphs);
     io.FontDefault = font;
+
+    // 标题字体：同一字族，大一号，用于面板标题和数值。
+    ImFontConfig title_cfg{};
+    title_cfg.OversampleH = 2;
+    title_cfg.OversampleV = 2;
+    title_cfg.PixelSnapH = true;
+    title_cfg.FontNo = cand.font_no;
+    g_font_title = io.Fonts->AddFontFromFileTTF(cand.path, font_size * 1.2f, &title_cfg, ranges);
+
+    // 辅助字号：提示文字、空状态、表头、单位。比正文小一级但仍是 13px 左右，
+    // 低于 12 在这个 DPI 上就开始糊了。
+    ImFontConfig small_cfg{};
+    small_cfg.OversampleH = 2;
+    small_cfg.OversampleV = 2;
+    small_cfg.PixelSnapH = true;
+    small_cfg.FontNo = cand.font_no;
+    g_font_small = io.Fonts->AddFontFromFileTTF(cand.path, font_size * 0.86f, &small_cfg, ranges);
+
+    // 等宽字体除了 ASCII 还要带中文：日志里既有 JLinkExe 的英文输出，
+    // 也有我们自己写的中文提示。Consolas/Courier 里没有汉字，单给范围没用，
+    // 必须把界面字体以 MergeMode 合并进来当 CJK 回退。
+    static ImVector<ImWchar> mono_ranges;
+    const ImWchar* cjk = io.Fonts->GetGlyphRangesChineseSimplifiedCommon();
+    for (const FontCand& mono : kMonoFonts) {
+      if (!std::filesystem::exists(mono.path)) {
+        continue;
+      }
+      ImFontConfig mono_cfg{};
+      mono_cfg.OversampleH = 1;
+      mono_cfg.OversampleV = 1;
+      mono_cfg.PixelSnapH = true;
+      mono_cfg.FontNo = mono.font_no;
+      g_font_mono = io.Fonts->AddFontFromFileTTF(mono.path, font_size * 0.95f, &mono_cfg,
+                                                 cjk);
+      if (g_font_mono == nullptr) {
+        continue;
+      }
+      // 同一个字号下把中文字形合并进等宽字体。
+      ImFontConfig merge_cfg{};
+      merge_cfg.MergeMode = true;
+      merge_cfg.OversampleH = 1;
+      merge_cfg.OversampleV = 1;
+      merge_cfg.PixelSnapH = true;
+      merge_cfg.FontNo = cand.font_no;
+      io.Fonts->AddFontFromFileTTF(cand.path, font_size * 0.95f, &merge_cfg, cjk);
+      break;
+    }
     return;
   }
   io.Fonts->AddFontDefault();
@@ -257,7 +372,7 @@ public:
   std::filesystem::path root = repo_root();
   Project proj;
   std::filesystem::path project_path;
-  std::filesystem::path generated_script = root / "tool/.generated_flash.jlink";
+  std::filesystem::path generated_script = config_dir(root) / ".generated_flash.jlink";
 
   JLinkDrv jlink;
   ScopeRing ring;
@@ -273,6 +388,82 @@ public:
 
   std::thread monitor_thread;
   std::atomic<bool> monitor_stop{false};
+
+  // ---- 后台任务（连接 / 器件导入）----
+  std::thread worker_thread;
+  std::atomic<bool> worker_running{false};
+  std::atomic<int> worker_code{0};  // 0 = 还没结果, 1 = 成功, 2 = 失败
+  std::mutex worker_mu;
+  std::string worker_kind;
+  std::string worker_msg;
+
+  bool worker_busy() const { return worker_running.load(); }
+
+  std::string worker_message() {
+    std::lock_guard<std::mutex> lock(worker_mu);
+    return worker_msg;
+  }
+
+  void start_worker(const std::string& kind, std::function<bool(std::string&)> fn) {
+    if (worker_running.load()) {
+      return;
+    }
+    if (worker_thread.joinable()) {
+      worker_thread.join();
+    }
+    worker_kind = kind;
+    {
+      std::lock_guard<std::mutex> lock(worker_mu);
+      worker_msg.clear();
+    }
+    worker_code.store(0);
+    worker_running.store(true);
+    worker_thread = std::thread([this, fn]() {
+      std::string msg;
+      bool ok = false;
+      try {
+        ok = fn(msg);
+      } catch (const std::exception& e) {
+        msg = e.what();
+        ok = false;
+      } catch (...) {
+        msg = "未知错误";
+        ok = false;
+      }
+      {
+        std::lock_guard<std::mutex> lock(worker_mu);
+        worker_msg = msg;
+      }
+      worker_code.store(ok ? 1 : 2);
+      worker_running.store(false);
+    });
+  }
+
+  // 取走已完成任务的结果；没有结果时返回 false。
+  bool take_worker_result(std::string& kind, bool& ok, std::string& msg) {
+    if (worker_running.load() || worker_code.load() == 0) {
+      return false;
+    }
+    kind = worker_kind;
+    ok = worker_code.load() == 1;
+    msg = worker_message();
+    if (worker_thread.joinable()) {
+      worker_thread.join();
+    }
+    worker_kind.clear();
+    worker_code.store(0);
+    return true;
+  }
+
+  void wait_worker() {
+    if (worker_thread.joinable()) {
+      worker_thread.join();
+    }
+    worker_running.store(false);
+    worker_code.store(0);
+    worker_kind.clear();
+  }
+
   std::filesystem::path elf_path() const {
     return proj.elf.is_absolute() ? proj.elf : root / proj.elf;
   }
@@ -311,62 +502,727 @@ public:
 
 namespace {
 
-void apply_common_style_metrics(ImGuiStyle& s) {
-  s.WindowRounding = 3.0f;
-  s.FrameRounding = 2.0f;
-  s.GrabRounding = 2.0f;
-  s.ScrollbarRounding = 2.0f;
-  s.WindowPadding = ImVec2(8, 6);
-  s.FramePadding = ImVec2(6, 3);
-  s.ItemSpacing = ImVec2(5, 4);
-  s.ItemInnerSpacing = ImVec2(4, 3);
-  s.ScrollbarSize = 10.0f;
-  s.GrabMinSize = 8.0f;
-  s.TabBarBorderSize = 1.0f;
-  s.DockingSeparatorSize = 2.0f;
+// ImGui 的 StyleColors*/apply_common_style_metrics 只覆盖一部分字段，
+// 反复 ScaleAllSizes 会让 IndentSpacing / CellPadding 之类的字段越乘越大。
+// 这里保存一份"未缩放"的基准样式，每次重建样式前先复原。
+ImGuiStyle g_base_style;
+bool g_base_style_ready = false;
+
+// ---- 设计令牌 -------------------------------------------------------------
+// 深色为主色调：低饱和蓝灰底 + 一个亮蓝强调色。所有面板只允许用这里的颜色，
+// 避免各处 ImVec4 手写导致"偏蓝的蓝、偏紫的蓝"混在一起。
+struct Palette {
+  ImVec4 bg;          // 窗口底色
+  ImVec4 surface;     // 面板/卡片
+  ImVec4 raised;      // 输入框、按钮
+  ImVec4 raised_hover;
+  ImVec4 raised_active;
+  ImVec4 border;
+  ImVec4 text;
+  ImVec4 text_muted;
+  ImVec4 accent;
+  ImVec4 accent_hover;
+  ImVec4 accent_pressed;
+  // action = "会真的让设备动作" 的主按钮（连接/烧录/发送）。
+  // 用绿色 + 深色文字：白字压在 #22C55E 上只有 2.2:1，深字有 8:1。
+  ImVec4 action;
+  ImVec4 action_hover;
+  ImVec4 action_pressed;
+  ImVec4 on_action;
+  ImVec4 success;
+  ImVec4 warn;
+  ImVec4 danger;
+};
+
+Palette palette_for(bool dark) {
+  Palette p{};
+  if (dark) {
+    // 四层表面：bg → surface(卡片) → raised(输入框/按钮) → raised_active。
+    // 层级靠"每一步都是可见的一档"，而不是四个几乎一样的灰。
+    p.bg = ImVec4(0.059f, 0.071f, 0.090f, 1.0f);        // #0F1217
+    p.surface = ImVec4(0.090f, 0.110f, 0.137f, 1.0f);   // #171C23
+    p.raised = ImVec4(0.137f, 0.165f, 0.204f, 1.0f);    // #232A34
+    p.raised_hover = ImVec4(0.173f, 0.208f, 0.255f, 1.0f);
+    p.raised_active = ImVec4(0.212f, 0.251f, 0.302f, 1.0f);
+    p.border = ImVec4(0.196f, 0.227f, 0.271f, 1.0f);    // #323A45
+    p.text = ImVec4(0.906f, 0.918f, 0.941f, 1.0f);
+    p.text_muted = ImVec4(0.584f, 0.620f, 0.671f, 1.0f);  // #959EA9，比原来亮一档
+    p.accent = ImVec4(0.318f, 0.557f, 1.000f, 1.0f);      // 选中/焦点/拖拽
+    p.accent_hover = ImVec4(0.412f, 0.639f, 1.000f, 1.0f);
+    p.accent_pressed = ImVec4(0.227f, 0.447f, 0.851f, 1.0f);
+    p.action = ImVec4(0.133f, 0.773f, 0.369f, 1.0f);      // #22C55E
+    p.action_hover = ImVec4(0.196f, 0.831f, 0.443f, 1.0f);
+    p.action_pressed = ImVec4(0.086f, 0.639f, 0.294f, 1.0f);
+    p.on_action = ImVec4(0.031f, 0.078f, 0.051f, 1.0f);   // #08140D
+    p.success = ImVec4(0.208f, 0.753f, 0.541f, 1.0f);
+    p.warn = ImVec4(0.918f, 0.702f, 0.153f, 1.0f);
+    p.danger = ImVec4(0.941f, 0.325f, 0.325f, 1.0f);
+  } else {
+    p.bg = ImVec4(0.910f, 0.922f, 0.941f, 1.0f);        // #E8EBF0
+    p.surface = ImVec4(1.000f, 1.000f, 1.000f, 1.0f);
+    p.raised = ImVec4(0.949f, 0.961f, 0.976f, 1.0f);    // #F2F5F9
+    p.raised_hover = ImVec4(0.902f, 0.922f, 0.949f, 1.0f);
+    p.raised_active = ImVec4(0.851f, 0.878f, 0.914f, 1.0f);
+    p.border = ImVec4(0.831f, 0.851f, 0.882f, 1.0f);    // #D4D9E1
+    p.text = ImVec4(0.086f, 0.110f, 0.145f, 1.0f);
+    p.text_muted = ImVec4(0.361f, 0.400f, 0.451f, 1.0f);  // #5C6673
+    p.accent = ImVec4(0.145f, 0.435f, 0.878f, 1.0f);
+    p.accent_hover = ImVec4(0.216f, 0.518f, 0.941f, 1.0f);
+    p.accent_pressed = ImVec4(0.106f, 0.357f, 0.749f, 1.0f);
+    p.action = ImVec4(0.086f, 0.639f, 0.290f, 1.0f);      // #16A34A
+    p.action_hover = ImVec4(0.133f, 0.773f, 0.369f, 1.0f);
+    p.action_pressed = ImVec4(0.063f, 0.502f, 0.235f, 1.0f);
+    p.on_action = ImVec4(0.024f, 0.071f, 0.043f, 1.0f);
+    p.success = ImVec4(0.129f, 0.596f, 0.412f, 1.0f);
+    p.warn = ImVec4(0.729f, 0.541f, 0.075f, 1.0f);
+    p.danger = ImVec4(0.851f, 0.176f, 0.125f, 1.0f);
+  }
+  return p;
 }
 
-void apply_accent_colors(ImGuiStyle& s, bool dark) {
-  const ImVec4 accent = dark ? ImVec4(0.20f, 0.55f, 0.90f, 1.0f)
-                               : ImVec4(0.12f, 0.42f, 0.78f, 1.0f);
-  s.Colors[ImGuiCol_Header] = accent;
-  s.Colors[ImGuiCol_HeaderHovered] =
-      dark ? ImVec4(0.28f, 0.62f, 0.95f, 1.0f) : ImVec4(0.22f, 0.52f, 0.88f, 1.0f);
-  s.Colors[ImGuiCol_HeaderActive] =
-      dark ? ImVec4(0.15f, 0.48f, 0.82f, 1.0f) : ImVec4(0.10f, 0.38f, 0.72f, 1.0f);
-  s.Colors[ImGuiCol_TabHovered] = accent;
-  if (dark) {
-    s.Colors[ImGuiCol_Tab] = ImVec4(0.12f, 0.14f, 0.18f, 1.0f);
-    s.Colors[ImGuiCol_TabActive] = ImVec4(0.18f, 0.50f, 0.85f, 1.0f);
-    s.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.14f, 0.16f, 0.22f, 1.0f);
-  } else {
-    s.Colors[ImGuiCol_Tab] = ImVec4(0.82f, 0.85f, 0.90f, 1.0f);
-    s.Colors[ImGuiCol_TabActive] = ImVec4(0.72f, 0.80f, 0.94f, 1.0f);
-    s.Colors[ImGuiCol_TitleBg] = ImVec4(0.90f, 0.91f, 0.94f, 1.0f);
-    s.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.78f, 0.82f, 0.90f, 1.0f);
-    s.Colors[ImGuiCol_MenuBarBg] = ImVec4(0.88f, 0.89f, 0.93f, 1.0f);
-    s.Colors[ImGuiCol_Border] = ImVec4(0.70f, 0.74f, 0.80f, 0.65f);
-    s.Colors[ImGuiCol_Separator] = ImVec4(0.72f, 0.76f, 0.82f, 0.55f);
-    s.Colors[ImGuiCol_DockingEmptyBg] = ImVec4(0.88f, 0.89f, 0.92f, 1.0f);
-    s.Colors[ImGuiCol_ChildBg] = ImVec4(0.96f, 0.96f, 0.98f, 1.0f);
-    s.Colors[ImGuiCol_ScrollbarBg] = ImVec4(0.92f, 0.93f, 0.96f, 1.0f);
+Palette g_pal = palette_for(true);
+
+// 空停靠区提示窗口的名字标记：出现在窗口名里就说明"这不是用户的面板"。
+constexpr const char* kDockHintMarker = "###dock_hint_";
+
+void apply_style_metrics(ImGuiStyle& s) {
+  // 禁用态文字太淡会导致浅色主题下按钮“看不见”，统一抬到 0.72。
+  s.DisabledAlpha = 0.72f;
+  s.WindowRounding = 10.0f;
+  s.ChildRounding = 8.0f;
+  s.FrameRounding = 6.0f;
+  s.PopupRounding = 10.0f;
+  s.GrabRounding = 3.0f;
+  s.TabRounding = 7.0f;
+  s.ScrollbarRounding = 8.0f;
+
+  s.WindowPadding = ImVec2(12, 10);
+  // 密度：调试工具一屏要放得下更多行信息。控件高 ~28px、行距 ~34px，
+  // 比"设置页"式的 30/37 紧一档，但仍留出不会被点错的缝隙。
+  s.FramePadding = ImVec2(9, 6);
+  s.CellPadding = ImVec2(8, 4);
+  s.ItemSpacing = ImVec2(8, 6);
+  s.ItemInnerSpacing = ImVec2(7, 5);
+  s.IndentSpacing = 16.0f;
+  s.ScrollbarSize = 13.0f;
+  s.GrabMinSize = 12.0f;
+
+  // 卡片保留 1px 边框：四层表面之间的差值在小尺寸屏幕上不够撑起"面的边界"。
+  // 窗口本身仍无边框（否则整个应用像 90 年代 Win32 程序）。
+  s.WindowBorderSize = 0.0f;
+  s.ChildBorderSize = 1.0f;
+  // 输入框必须有 1px 边框：全无边框时浅色主题下输入框和卡片底色几乎一样，
+  // 用户根本看不出"这里能输入"。
+  s.FrameBorderSize = 1.0f;
+  s.PopupBorderSize = 1.0f;
+  s.TabBarBorderSize = 0.0f;
+  s.TabBarOverlineSize = 2.0f;
+  // 5px：3px 的分隔条没有任何视觉提示时几乎抓不住（实测要试 5~10 次才点中一次）。
+  s.DockingSeparatorSize = 5.0f;
+  s.SeparatorTextBorderSize = 1.0f;
+  s.SeparatorTextPadding = ImVec2(0, 7);
+  s.SeparatorTextAlign = ImVec2(0.0f, 0.5f);
+  s.WindowMenuButtonPosition = ImGuiDir_None;
+  s.TableAngledHeadersAngle = 0.0f;
+}
+
+void apply_style_colors(ImGuiStyle& s, bool dark) {
+  const Palette p = palette_for(dark);
+  ImVec4* c = s.Colors;
+  c[ImGuiCol_Text] = p.text;
+  c[ImGuiCol_TextDisabled] = p.text_muted;
+  c[ImGuiCol_WindowBg] = p.bg;
+  c[ImGuiCol_ChildBg] = p.surface;
+  c[ImGuiCol_PopupBg] = dark ? ImVec4(0.098f, 0.110f, 0.133f, 1.0f) : p.surface;
+  c[ImGuiCol_Border] = p.border;
+  c[ImGuiCol_BorderShadow] = ImVec4(0, 0, 0, 0);
+
+  // 浅色主题下输入框用比卡片更沉的灰；深色主题沿用 raised 就好。
+  c[ImGuiCol_FrameBg] = dark ? p.raised : ImVec4(0.898f, 0.910f, 0.929f, 1.0f);
+  c[ImGuiCol_FrameBgHovered] = p.raised_hover;
+  c[ImGuiCol_FrameBgActive] = p.raised_active;
+
+  c[ImGuiCol_TitleBg] = p.bg;
+  c[ImGuiCol_TitleBgActive] = p.bg;
+  c[ImGuiCol_TitleBgCollapsed] = p.bg;
+  c[ImGuiCol_MenuBarBg] = p.surface;
+
+  c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
+  c[ImGuiCol_ScrollbarGrab] = dark ? ImVec4(0.239f, 0.263f, 0.310f, 1.0f)
+                                   : ImVec4(0.784f, 0.804f, 0.839f, 1.0f);
+  c[ImGuiCol_ScrollbarGrabHovered] = dark ? ImVec4(0.310f, 0.341f, 0.400f, 1.0f)
+                                          : ImVec4(0.706f, 0.733f, 0.776f, 1.0f);
+  c[ImGuiCol_ScrollbarGrabActive] = p.accent;
+
+  c[ImGuiCol_CheckMark] = p.accent;
+  c[ImGuiCol_SliderGrab] = p.accent;
+  c[ImGuiCol_SliderGrabActive] = p.accent_hover;
+
+  c[ImGuiCol_Button] = p.raised;
+  c[ImGuiCol_ButtonHovered] = p.raised_hover;
+  c[ImGuiCol_ButtonActive] = p.raised_active;
+
+  // 选中态（下拉高亮、树节点、列表行）用很淡的强调色，避免整屏发光。
+  c[ImGuiCol_Header] = ImVec4(p.accent.x, p.accent.y, p.accent.z, dark ? 0.22f : 0.16f);
+  c[ImGuiCol_HeaderHovered] = ImVec4(p.accent.x, p.accent.y, p.accent.z, dark ? 0.32f : 0.24f);
+  c[ImGuiCol_HeaderActive] = ImVec4(p.accent.x, p.accent.y, p.accent.z, dark ? 0.42f : 0.32f);
+
+  c[ImGuiCol_Separator] = p.border;
+  c[ImGuiCol_SeparatorHovered] = p.accent;
+  c[ImGuiCol_SeparatorActive] = p.accent;
+
+  // 停靠分隔条的 hover/active 颜色由 imgui 用 ResizeGripHovered/Active 覆盖
+  // （imgui.cpp 里对根节点 PushStyleColor 换成这两个），所以想让它有反馈必须调这里：
+  // 0.35 的透明度在深色底上几乎看不见，改成实色。
+  c[ImGuiCol_ResizeGrip] = ImVec4(0, 0, 0, 0);
+  c[ImGuiCol_ResizeGripHovered] = ImVec4(p.accent.x, p.accent.y, p.accent.z, 0.80f);
+  c[ImGuiCol_ResizeGripActive] = p.accent;
+
+  c[ImGuiCol_Tab] = dark ? ImVec4(0.086f, 0.098f, 0.118f, 1.0f) : ImVec4(0.925f, 0.937f, 0.953f, 1.0f);
+  c[ImGuiCol_TabHovered] = ImVec4(p.accent.x, p.accent.y, p.accent.z, 0.35f);
+  c[ImGuiCol_TabSelected] = p.surface;
+  c[ImGuiCol_TabSelectedOverline] = p.accent;
+  c[ImGuiCol_TabDimmed] = c[ImGuiCol_Tab];
+  c[ImGuiCol_TabDimmedSelected] = p.surface;
+  c[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(p.accent.x, p.accent.y, p.accent.z, 0.35f);
+
+  c[ImGuiCol_DockingPreview] = ImVec4(p.accent.x, p.accent.y, p.accent.z, 0.55f);
+  c[ImGuiCol_DockingEmptyBg] = p.bg;
+
+  c[ImGuiCol_PlotLines] = p.accent;
+  c[ImGuiCol_PlotLinesHovered] = p.accent_hover;
+  c[ImGuiCol_PlotHistogram] = p.accent;
+  c[ImGuiCol_PlotHistogramHovered] = p.accent_hover;
+
+  c[ImGuiCol_TableHeaderBg] = dark ? ImVec4(0.098f, 0.110f, 0.133f, 1.0f) : p.raised;
+  c[ImGuiCol_TableBorderStrong] = p.border;
+  c[ImGuiCol_TableBorderLight] = ImVec4(p.border.x, p.border.y, p.border.z, 0.6f);
+  c[ImGuiCol_TableRowBg] = ImVec4(0, 0, 0, 0);
+  c[ImGuiCol_TableRowBgAlt] = dark ? ImVec4(1, 1, 1, 0.018f) : ImVec4(0, 0, 0, 0.022f);
+
+  c[ImGuiCol_TextSelectedBg] = ImVec4(p.accent.x, p.accent.y, p.accent.z, 0.35f);
+  c[ImGuiCol_DragDropTarget] = p.accent;
+  c[ImGuiCol_NavCursor] = p.accent;
+  c[ImGuiCol_NavWindowingHighlight] = ImVec4(1, 1, 1, 0.7f);
+  c[ImGuiCol_NavWindowingDimBg] = ImVec4(0, 0, 0, 0.35f);
+  c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.45f);
+}
+
+void apply_plot_style(bool dark) {
+  const Palette p = palette_for(dark);
+  ImPlotStyle& s = ImPlot::GetStyle();
+  s.Colors[ImPlotCol_FrameBg] = ImVec4(0, 0, 0, 0);
+  s.Colors[ImPlotCol_PlotBg] = dark ? ImVec4(0.067f, 0.078f, 0.094f, 1.0f) : ImVec4(0.976f, 0.980f, 0.988f, 1.0f);
+  s.Colors[ImPlotCol_PlotBorder] = p.border;
+  s.Colors[ImPlotCol_Line] = p.accent;
+  s.Colors[ImPlotCol_Fill] = ImVec4(p.accent.x, p.accent.y, p.accent.z, 0.20f);
+  s.Colors[ImPlotCol_AxisText] = p.text_muted;
+  s.Colors[ImPlotCol_AxisGrid] = ImVec4(p.text_muted.x, p.text_muted.y, p.text_muted.z, dark ? 0.16f : 0.22f);
+  s.Colors[ImPlotCol_AxisTick] = p.text_muted;
+  s.Colors[ImPlotCol_LegendBg] = ImVec4(0, 0, 0, 0);
+  s.Colors[ImPlotCol_LegendText] = p.text;
+  s.Colors[ImPlotCol_TitleText] = p.text;
+  s.Colors[ImPlotCol_InlayText] = p.text;
+  s.Colors[ImPlotCol_Selection] = ImVec4(p.accent.x, p.accent.y, p.accent.z, 0.25f);
+  s.PlotPadding = ImVec2(8, 8);
+  s.LegendPadding = ImVec2(8, 6);
+  s.LineWeight = 1.6f;
+  ImPlot::SetNextMarkerStyle(ImPlotMarker_Circle);
+}
+
+// ---- 小部件 ---------------------------------------------------------------
+// 这些是"卡片化"界面的积木：分节标题、状态徽章、主/次按钮、键值行。
+// 全部只依赖 palette，所以深浅两套主题自动成立。
+
+void text_muted(const char* text) {
+  ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text_muted);
+  ImGui::TextUnformatted(text);
+  ImGui::PopStyleColor();
+}
+
+void section_header(const char* text) {
+  ImGui::Spacing();
+  ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text_muted);
+  ImGui::TextUnformatted(text);
+  ImGui::PopStyleColor();
+  ImGui::PushStyleColor(ImGuiCol_Separator, g_pal.border);
+  ImGui::Separator();
+  ImGui::PopStyleColor();
+  ImGui::Spacing();
+}
+
+void space(float h) {
+  if (h > 0.0f) {
+    ImGui::Dummy(ImVec2(0.0f, h));
   }
+}
+
+std::string format_hex32(std::uint32_t value) {
+  char buf[16]{};
+  std::snprintf(buf, sizeof(buf), "0x%08X", value);
+  return std::string(buf);
+}
+
+// 状态徽章：圆角小胶囊 + 圆点 + 文字。
+void status_pill(const char* text, const ImVec4& color) {
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(color.x, color.y, color.z, 0.14f));
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 20.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 4.0f));
+  const ImVec2 text_size = ImGui::CalcTextSize(text);
+  ImGui::BeginChild("##pill", ImVec2(text_size.x + 34.0f, text_size.y + 8.0f), ImGuiChildFlags_None,
+                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+  const ImVec2 start = ImGui::GetCursorScreenPos();
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const float cy = start.y + text_size.y * 0.5f + 4.0f;
+  dl->AddCircleFilled(ImVec2(start.x + 5.0f, cy), 3.5f, ImGui::GetColorU32(color));
+  ImGui::SetCursorScreenPos(ImVec2(start.x + 15.0f, start.y + 4.0f));
+  ImGui::PushStyleColor(ImGuiCol_Text, color);
+  ImGui::TextUnformatted(text);
+  ImGui::PopStyleColor();
+  ImGui::EndChild();
+  ImGui::PopStyleVar(2);
+  ImGui::PopStyleColor();
+}
+
+// ---- 图标 -----------------------------------------------------------------
+// 不引入图标字体：这里只需要十来个图标，而 1.875× DPI 下图标字体还得单独配字号，
+// 图集也会膨胀。ImDrawList 直接画矢量，任意缩放都锐利，和文字同一套语义色。
+enum class Icon {
+  None,
+  Plug,      // 连接
+  Bolt,      // 烧录
+  Folder,    // 浏览 / 文件
+  Refresh,   // 刷新
+  Send,      // 发送
+  Trash,     // 清空
+  Copy,      // 复制
+  Download,  // 仅下载 / 导出
+  Save,      // 保存日志
+  Chart,     // 波形
+  Wave,      // 空状态：波形
+  Search,    // 搜索
+  Info,      // 空状态：提示
+  Play,      // 启动监视
+  Stop,      // 停止监视
+  X,         // 断开 / 关闭
+};
+
+void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float size, ImU32 color) {
+  if (dl == nullptr || icon == Icon::None) {
+    return;
+  }
+  const float h = size * 0.5f;
+  const float lw = std::max(1.3f, size * 0.10f);
+  auto P = [&](float x, float y) { return ImVec2(center.x + x * h, center.y + y * h); };
+  switch (icon) {
+    case Icon::Plug: {
+      // 插头：两个插脚 + 圆角本体 + 线缆
+      dl->PathLineTo(P(-0.34f, -0.28f));
+      dl->PathLineTo(P(0.20f, -0.28f));
+      dl->PathLineTo(P(0.20f, 0.30f));
+      dl->PathLineTo(P(-0.34f, 0.30f));
+      dl->PathStroke(color, ImDrawFlags_Closed, lw);
+      dl->AddLine(P(-0.22f, -0.28f), P(-0.22f, -0.68f), color, lw);
+      dl->AddLine(P(0.08f, -0.28f), P(0.08f, -0.68f), color, lw);
+      dl->AddLine(P(0.20f, 0.02f), P(0.66f, 0.02f), color, lw);
+      break;
+    }
+    case Icon::Bolt: {
+      const ImVec2 pts[] = {P(0.12f, -0.86f), P(-0.44f, 0.06f), P(-0.02f, 0.06f),
+                            P(-0.14f, 0.86f), P(0.46f, -0.10f), P(0.02f, -0.10f)};
+      dl->AddConvexPolyFilled(pts, 6, color);
+      break;
+    }
+    case Icon::Folder: {
+      dl->PathLineTo(P(-0.74f, 0.52f));
+      dl->PathLineTo(P(-0.74f, -0.34f));
+      dl->PathLineTo(P(-0.14f, -0.34f));
+      dl->PathLineTo(P(-0.02f, -0.54f));
+      dl->PathLineTo(P(0.40f, -0.54f));
+      dl->PathLineTo(P(0.50f, -0.34f));
+      dl->PathLineTo(P(0.74f, -0.34f));
+      dl->PathLineTo(P(0.74f, 0.52f));
+      dl->PathStroke(color, ImDrawFlags_Closed, lw);
+      break;
+    }
+    case Icon::Refresh: {
+      dl->PathArcTo(center, h * 0.62f, 0.55f, 5.70f, 24);
+      dl->PathStroke(color, 0, lw);
+      dl->AddTriangleFilled(P(0.66f, -0.62f), P(0.20f, -0.52f), P(0.58f, -0.12f), color);
+      break;
+    }
+    case Icon::Send: {
+      const ImVec2 pts[] = {P(0.80f, -0.66f), P(-0.76f, 0.02f), P(-0.08f, 0.20f)};
+      dl->AddConvexPolyFilled(pts, 3, color);
+      dl->AddLine(P(0.80f, -0.66f), P(-0.08f, 0.20f), color, lw * 0.8f);
+      dl->AddLine(P(-0.08f, 0.20f), P(-0.02f, 0.72f), color, lw);
+      break;
+    }
+    case Icon::Trash: {
+      dl->AddLine(P(-0.62f, -0.42f), P(0.62f, -0.42f), color, lw);
+      dl->AddLine(P(-0.20f, -0.42f), P(-0.20f, -0.70f), color, lw);
+      dl->AddLine(P(0.20f, -0.42f), P(0.20f, -0.70f), color, lw);
+      dl->AddLine(P(-0.20f, -0.70f), P(0.20f, -0.70f), color, lw);
+      dl->PathLineTo(P(-0.44f, -0.42f));
+      dl->PathLineTo(P(-0.34f, 0.66f));
+      dl->PathLineTo(P(0.34f, 0.66f));
+      dl->PathLineTo(P(0.44f, -0.42f));
+      dl->PathStroke(color, 0, lw);
+      dl->AddLine(P(-0.10f, -0.18f), P(-0.10f, 0.40f), color, lw * 0.8f);
+      dl->AddLine(P(0.10f, -0.18f), P(0.10f, 0.40f), color, lw * 0.8f);
+      break;
+    }
+    case Icon::Copy: {
+      dl->AddRect(P(-0.70f, -0.62f), P(0.18f, 0.30f), color, h * 0.16f, 0, lw);
+      dl->AddRect(P(-0.18f, -0.30f), P(0.70f, 0.62f), color, h * 0.16f, 0, lw);
+      break;
+    }
+    case Icon::Download: {
+      dl->AddLine(P(0.0f, -0.66f), P(0.0f, 0.20f), color, lw);
+      dl->AddLine(P(-0.36f, -0.14f), P(0.0f, 0.22f), color, lw);
+      dl->AddLine(P(0.36f, -0.14f), P(0.0f, 0.22f), color, lw);
+      dl->PathLineTo(P(-0.62f, 0.30f));
+      dl->PathLineTo(P(-0.62f, 0.64f));
+      dl->PathLineTo(P(0.62f, 0.64f));
+      dl->PathLineTo(P(0.62f, 0.30f));
+      dl->PathStroke(color, 0, lw);
+      break;
+    }
+    case Icon::Save: {
+      dl->AddRect(P(-0.62f, -0.62f), P(0.62f, 0.62f), color, h * 0.14f, 0, lw);
+      dl->AddRectFilled(P(-0.28f, -0.62f), P(0.28f, -0.18f), color, h * 0.06f);
+      dl->AddRect(P(-0.34f, 0.16f), P(0.34f, 0.62f), color, h * 0.06f, 0, lw * 0.8f);
+      break;
+    }
+    case Icon::Chart: {
+      dl->AddLine(P(-0.68f, 0.62f), P(0.68f, 0.62f), color, lw);
+      dl->AddLine(P(-0.68f, 0.62f), P(-0.68f, -0.62f), color, lw);
+      const ImVec2 pts[] = {P(-0.40f, 0.30f), P(-0.10f, -0.12f), P(0.16f, 0.14f), P(0.56f, -0.46f)};
+      dl->AddPolyline(pts, 4, color, 0, lw);
+      break;
+    }
+    case Icon::Wave: {
+      const ImVec2 pts[] = {P(-0.78f, 0.0f),  P(-0.46f, -0.52f), P(-0.14f, 0.52f),
+                            P(0.18f, -0.52f), P(0.50f, 0.52f),  P(0.78f, 0.0f)};
+      dl->AddPolyline(pts, 6, color, 0, lw);
+      break;
+    }
+    case Icon::Search: {
+      dl->AddCircle(P(-0.10f, -0.10f), h * 0.50f, color, 20, lw);
+      dl->AddLine(P(0.26f, 0.26f), P(0.70f, 0.70f), color, lw);
+      break;
+    }
+    case Icon::Info: {
+      dl->AddCircle(center, h * 0.72f, color, 24, lw);
+      dl->AddLine(P(0.0f, -0.10f), P(0.0f, 0.42f), color, lw);
+      dl->AddCircleFilled(P(0.0f, -0.44f), lw * 0.9f, color);
+      break;
+    }
+    case Icon::Play: {
+      const ImVec2 pts[] = {P(-0.52f, -0.62f), P(0.62f, 0.0f), P(-0.52f, 0.62f)};
+      dl->AddConvexPolyFilled(pts, 3, color);
+      break;
+    }
+    case Icon::Stop: {
+      dl->AddRectFilled(P(-0.52f, -0.52f), P(0.52f, 0.52f), color, h * 0.14f);
+      break;
+    }
+    case Icon::X: {
+      dl->AddLine(P(-0.54f, -0.54f), P(0.54f, 0.54f), color, lw);
+      dl->AddLine(P(0.54f, -0.54f), P(-0.54f, 0.54f), color, lw);
+      break;
+    }
+    default: {
+      break;
+    }
+  }
+}
+
+void text_small(const char* text) {
+  if (g_font_small != nullptr) {
+    ImGui::PushFont(g_font_small);
+  }
+  ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text_muted);
+  ImGui::TextUnformatted(text);
+  ImGui::PopStyleColor();
+  if (g_font_small != nullptr) {
+    ImGui::PopFont();
+  }
+}
+
+// ---- 按钮 -----------------------------------------------------------------
+// 统一走一个自绘实现：图标 + 文字居中成组，禁用态跟随 style.Alpha 自然变淡，
+// 三种语义色（action / neutral / danger）只是配色参数不同。
+struct ButtonColors {
+  ImVec4 bg;
+  ImVec4 bg_hover;
+  ImVec4 bg_active;
+  ImVec4 fg;
+  bool border;
+};
+
+bool draw_button(const char* id, Icon icon, const char* label, const ImVec2& size,
+                 const ButtonColors& bc) {
+  const ImGuiStyle& st = ImGui::GetStyle();
+  const float alpha = st.Alpha;
+  const float h = (size.y > 0.0f) ? size.y : ImGui::GetFrameHeight();
+  const float icon_sz = ImGui::GetFontSize() * 0.95f;
+  const bool has_icon = (icon != Icon::None);
+  // 标签以 "##" 开头表示"只要图标"，ID 与显示文本分开（imgui 的隐藏标签约定）。
+  const bool has_text = label != nullptr && label[0] != '\0' &&
+                        !(label[0] == '#' && label[1] == '#');
+  const ImVec2 ts = has_text ? ImGui::CalcTextSize(label) : ImVec2(0.0f, 0.0f);
+  const float gap = (has_icon && has_text) ? 7.0f : 0.0f;
+  const float group_w = (has_icon ? icon_sz : 0.0f) + (has_text ? gap + ts.x : 0.0f);
+  float w = size.x;
+  if (w <= 0.0f) {
+    w = std::max(has_text ? 72.0f : h, group_w + st.FramePadding.x * 2.0f + 8.0f);
+  }
+  const ImVec2 pos = ImGui::GetCursorScreenPos();
+  ImGui::InvisibleButton(id, ImVec2(w, h));
+  const bool hovered = ImGui::IsItemHovered();
+  const bool held = ImGui::IsItemActive();
+  const bool clicked = ImGui::IsItemClicked();
+  // imgui 1.91.6 没有 IsItemEnabled()；BeginDisabled 会把 style.Alpha 乘上
+  // DisabledAlpha，所以 Alpha < 1 就等于"当前在禁用上下文里"。
+  const bool disabled = ImGui::GetStyle().Alpha < 0.999f;
+
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  ImVec4 bg = held ? bc.bg_active : (hovered ? bc.bg_hover : bc.bg);
+  bg.w *= alpha;
+  const ImU32 bg_u32 = ImGui::GetColorU32(bg);
+  const ImU32 fg_u32 =
+      ImGui::GetColorU32(ImVec4(bc.fg.x, bc.fg.y, bc.fg.z, bc.fg.w * alpha));
+  dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), bg_u32, st.FrameRounding);
+  if (bc.border && !disabled) {
+    dl->AddRect(pos, ImVec2(pos.x + w, pos.y + h),
+                ImGui::GetColorU32(ImVec4(g_pal.border.x, g_pal.border.y, g_pal.border.z, alpha)),
+                st.FrameRounding);
+  }
+  float x = pos.x + (w - group_w) * 0.5f;
+  if (has_icon) {
+    draw_icon(dl, icon, ImVec2(x + icon_sz * 0.5f, pos.y + h * 0.5f), icon_sz, fg_u32);
+    x += icon_sz + gap;
+  }
+  if (has_text) {
+    dl->AddText(ImVec2(x, pos.y + (h - ts.y) * 0.5f), fg_u32, label);
+  }
+  return clicked;
+}
+
+// 主按钮：会真的让设备动作（连接 / 烧录 / 发送）。绿色底 + 深色字。
+bool primary_button(const char* label, const ImVec2& size = ImVec2(0.0f, 0.0f),
+                    Icon icon = Icon::None) {
+  ImGui::PushID(label);
+  const ButtonColors bc{g_pal.action, g_pal.action_hover, g_pal.action_pressed, g_pal.on_action,
+                        false};
+  const bool clicked = draw_button("##primary", icon, label, size, bc);
+  ImGui::PopID();
+  return clicked;
+}
+
+// 次按钮：选择/浏览/复制这类不改设备状态的动作。
+bool secondary_button(const char* label, const ImVec2& size = ImVec2(0.0f, 0.0f),
+                      Icon icon = Icon::None) {
+  ImGui::PushID(label);
+  const ButtonColors bc{g_pal.raised, g_pal.raised_hover, g_pal.raised_active, g_pal.text, true};
+  const bool clicked = draw_button("##secondary", icon, label, size, bc);
+  ImGui::PopID();
+  return clicked;
+}
+
+// 危险按钮：清空/断开/删除。静态是中性色，悬停才变红。
+bool danger_button(const char* label, const ImVec2& size = ImVec2(0.0f, 0.0f),
+                   Icon icon = Icon::None) {
+  ImGui::PushID(label);
+  const ButtonColors bc{g_pal.raised, ImVec4(g_pal.danger.x, g_pal.danger.y, g_pal.danger.z, 0.85f),
+                        g_pal.danger, g_pal.text, true};
+  const bool clicked = draw_button("##danger", icon, label, size, bc);
+  ImGui::PopID();
+  return clicked;
+}
+
+// 路径省略：优先保住"文件名 + 上一级目录"，从最左边按整段删，避免出现
+// "…rdparty_vesc\bldc\buil" 这种从词中间断开的残句。
+std::string elide_path(const std::string& text, float max_w) {
+  if (ImGui::CalcTextSize(text.c_str()).x <= max_w) {
+    return text;
+  }
+  auto fits = [&](const std::string& s) {
+    return ImGui::CalcTextSize(s.c_str()).x <= max_w;
+  };
+  std::vector<std::string> parts;
+  std::string cur;
+  for (char ch : text) {
+    if (ch == '\\' || ch == '/') {
+      parts.push_back(cur);
+      cur.clear();
+    } else {
+      cur.push_back(ch);
+    }
+  }
+  parts.push_back(cur);
+  if (parts.size() >= 2) {
+    // 从最后一级往上加，保留"能放下"的最长尾巴，前缀统一用 "…\"。
+    std::string tail = parts.back();
+    std::string best = "…\\" + tail;
+    for (std::size_t i = parts.size() - 1; i > 0; --i) {
+      const std::string cand = "…\\" + parts[i - 1] + "\\" + tail;
+      if (!fits(cand)) {
+        break;
+      }
+      best = cand;
+      tail = parts[i - 1] + "\\" + tail;
+    }
+    if (fits(best)) {
+      return best;
+    }
+    // 文件名本身就超宽：从左边删到放得下。
+    std::string shown = best;
+    while (shown.size() > 4 && !fits(shown)) {
+      shown.erase(0, 1);
+    }
+    return shown;
+  }
+  std::string shown = text;
+  while (shown.size() > 4 && !fits("…" + shown)) {
+    shown.erase(0, 1);
+  }
+  return "…" + shown;
+}
+
+// 键值行：左边灰色标签，右边右对齐的值，超宽省略并在悬浮时给全文。
+void kv_row(const char* key, const std::string& value) {
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const float avail = ImGui::GetContentRegionAvail().x;
+  ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text_muted);
+  ImGui::TextUnformatted(key);
+  ImGui::PopStyleColor();
+  ImGui::SameLine();
+  const float key_w = ImGui::CalcTextSize(key).x + style.ItemSpacing.x * 2.0f;
+  // 留 10px 余量：CalcTextSize 与真实绘制之间有零点几像素差，不留就会被卡片右边裁掉。
+  const float value_w = std::max(40.0f, avail - key_w - 10.0f);
+  const std::string shown = elide_path(value, value_w);
+  ImGui::SetCursorPosX(ImGui::GetCursorPosX() + value_w -
+                       ImGui::CalcTextSize(shown.c_str()).x);
+  ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text);
+  ImGui::TextUnformatted(shown.c_str());
+  ImGui::PopStyleColor();
+  if (!shown.empty() && shown != value) {
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("%s", value.c_str());
+    }
+  }
+}
+
+// 空状态：图标 + 一句"现在是什么状态" + 可选的一句下一步动作。
+// 返回 action 被点击。
+bool empty_hint(Icon icon, const char* title, const char* subtitle, const char* action_label,
+                Icon action_icon = Icon::None) {
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const ImVec2 avail = ImGui::GetContentRegionAvail();
+  const ImVec2 base = ImGui::GetCursorPos();
+  const float icon_sz = 26.0f;
+  const float title_h = ImGui::GetTextLineHeight();
+  const float sub_h = (g_font_small != nullptr) ? ImGui::GetFontSize() * 0.86f : title_h;
+  const float block = icon_sz + 9.0f + title_h + (subtitle != nullptr ? 3.0f + sub_h : 0.0f) +
+                      (action_label != nullptr ? 12.0f + ImGui::GetFrameHeight() : 0.0f);
+  if (avail.y < block + 8.0f) {
+    return false;  // 面板太矮，宁可不画，也不要把按钮挤出可视区
+  }
+  float y = base.y + std::max(4.0f, (avail.y - block) * 0.38f);
+  bool clicked = false;
+
+  const ImVec2 icon_pos = ImGui::GetCursorScreenPos();
+  draw_icon(ImGui::GetWindowDrawList(), icon,
+            ImVec2(icon_pos.x + avail.x * 0.5f, icon_pos.y + icon_sz * 0.5f + y - base.y),
+            icon_sz,
+            ImGui::GetColorU32(ImVec4(g_pal.text_muted.x, g_pal.text_muted.y, g_pal.text_muted.z, 0.45f)));
+  ImGui::SetCursorPos(ImVec2(base.x, y));
+  ImGui::Dummy(ImVec2(avail.x, icon_sz));
+  y += icon_sz + 9.0f;
+
+  const float title_w = ImGui::CalcTextSize(title).x;
+  // 标题比面板还宽时也要从左边开始画：否则 x 变负，左边几个字会被裁掉。
+  ImGui::SetCursorPos(ImVec2(base.x + std::max(0.0f, (avail.x - title_w) * 0.5f), y));
+  ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text_muted);
+  ImGui::TextUnformatted(title);
+  ImGui::PopStyleColor();
+  y += title_h + 3.0f;
+
+  if (subtitle != nullptr) {
+    if (g_font_small != nullptr) {
+      ImGui::PushFont(g_font_small);
+    }
+    const float wrap_w = std::max(60.0f, avail.x - 12.0f);
+    const float sub_w = ImGui::CalcTextSize(subtitle, nullptr, false, wrap_w).x;
+    ImGui::SetCursorPos(ImVec2(base.x + std::max(0.0f, (avail.x - sub_w) * 0.5f), y));
+    ImGui::PushTextWrapPos(base.x + wrap_w);
+    ImGui::PushStyleColor(ImGuiCol_Text,
+                          ImVec4(g_pal.text_muted.x, g_pal.text_muted.y, g_pal.text_muted.z, 0.85f));
+    ImGui::TextUnformatted(subtitle);
+    ImGui::PopStyleColor();
+    ImGui::PopTextWrapPos();
+    if (g_font_small != nullptr) {
+      ImGui::PopFont();
+    }
+    y += sub_h + 12.0f;
+  }
+
+  if (action_label != nullptr) {
+    const ImGuiStyle& s2 = ImGui::GetStyle();
+    const float icon_w = (action_icon != Icon::None) ? ImGui::GetFontSize() * 0.95f + 7.0f : 0.0f;
+    const float w = ImGui::CalcTextSize(action_label).x + icon_w + s2.FramePadding.x * 2.0f + 8.0f;
+    ImGui::SetCursorPos(ImVec2(base.x + (avail.x - w) * 0.5f, y));
+    clicked = secondary_button(action_label, ImVec2(w, 0.0f), action_icon);
+  }
+  ImGui::SetCursorPos(ImVec2(base.x, base.y + avail.y));
+  return clicked;
+}
+
+// 卡片：带 1px 边框、圆角、surface 底色的分组容器。
+// 注意：BeginChild 的 size.y<=0 表示"占满剩余空间"；要"贴合内容高度"必须显式带上
+// ImGuiChildFlags_AutoResizeY，否则每张卡片都会把剩下的高度吃掉、后面的内容全被裁掉。
+void begin_card(const char* id, float height, ImGuiWindowFlags flags = 0) {
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 10));
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, g_pal.surface);
+  ImGui::PushStyleColor(ImGuiCol_Border, g_pal.border);
+  ImGui::BeginChild(id, ImVec2(0.0f, height), ImGuiChildFlags_AutoResizeY,
+                    flags | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+}
+void end_card() {
+  ImGui::EndChild();
+  ImGui::PopStyleColor(2);
+  ImGui::PopStyleVar(2);
 }
 
 }  // namespace
 
 void App::apply_theme() {
   ImGuiStyle& s = ImGui::GetStyle();
-  const bool dark = (theme_idx_ == 0);
-  if (dark) {
-    ImGui::StyleColorsDark(&s);
-    ImPlot::StyleColorsDark();
-  } else {
-    ImGui::StyleColorsLight(&s);
-    ImPlot::StyleColorsLight();
+  if (!g_base_style_ready) {
+    g_base_style = s;
+    g_base_style_ready = true;
   }
-  apply_common_style_metrics(s);
-  apply_accent_colors(s, dark);
+  s = g_base_style;
+  const bool dark = (theme_idx_ == 0);
+  g_pal = palette_for(dark);
+  ImGui::StyleColorsDark(&s);  // 先把所有颜色字段填满（含新增的），再统一覆盖
+  apply_style_metrics(s);
+  apply_style_colors(s, dark);
+  apply_plot_style(dark);
+  // 缩放放在最后一步，且基于基准样式，所以重复调用 apply_theme() 不会叠乘。
+  if (ui_scale_ > 1.01f) {
+    s.ScaleAllSizes(ui_scale_);
+    ImPlotStyle& ps = ImPlot::GetStyle();
+    ps.PlotPadding.x *= ui_scale_;
+    ps.PlotPadding.y *= ui_scale_;
+    ps.LegendPadding.x *= ui_scale_;
+    ps.LegendPadding.y *= ui_scale_;
+    ps.LineWeight *= ui_scale_;
+    ps.MarkerSize *= ui_scale_;
+  }
 }
 
 void App::framebuffer_clear_color(float& r, float& g, float& b) const {
@@ -380,14 +1236,56 @@ bool App::init(GLFWwindow* window) {
   impl_ = new Impl();
   impl_->project_path = default_project_path(impl_->root);
   project_set_defaults(impl_->proj, impl_->root);
-  impl_->generated_script = impl_->root / "tool/.generated_flash.jlink";
-  if (!std::filesystem::exists(impl_->root / "tool")) {
-    impl_->generated_script = impl_->root / ".generated_flash.jlink";
-  }
+  // 生成的 .jlink 脚本放配置目录，不往被调试的工程里写文件。
+  impl_->generated_script = config_dir(impl_->root) / ".generated_flash.jlink";
   if (std::filesystem::exists(impl_->project_path)) {
     std::string err;
     load_project(impl_->project_path, impl_->proj, err);
   }
+
+  // 没有工程文件、或工程里没填固件路径时，在 <repo>/build 里找最新的 .elf/.hex 预填。
+  // 只填空位，绝不覆盖用户已经填好的路径。--root 指到固件工程时基本就能直接连。
+  if (impl_->proj.elf.empty() || impl_->proj.hex.empty()) {
+    auto newest_with_ext = [](const std::filesystem::path& dir,
+                              const char* ext) -> std::filesystem::path {
+      std::error_code ec;
+      std::filesystem::path best;
+      std::filesystem::file_time_type best_time{};
+      if (!std::filesystem::is_directory(dir, ec)) {
+        return best;
+      }
+      for (std::filesystem::recursive_directory_iterator it(dir, ec), end; !ec && it != end;
+           it.increment(ec)) {
+        if (!it->is_regular_file(ec)) {
+          continue;
+        }
+        const std::filesystem::path p = it->path();
+        if (p.extension() != ext) {
+          continue;
+        }
+        const auto t = std::filesystem::last_write_time(p, ec);
+        if (best.empty() || t > best_time) {
+          best = p;
+          best_time = t;
+        }
+      }
+      return best;
+    };
+    const std::filesystem::path build_dir = impl_->root / "build";
+    if (impl_->proj.elf.empty()) {
+      const auto elf = newest_with_ext(build_dir, ".elf");
+      if (!elf.empty()) {
+        impl_->proj.elf = elf;
+      }
+    }
+    if (impl_->proj.hex.empty()) {
+      const auto hex = newest_with_ext(build_dir, ".hex");
+      if (!hex.empty()) {
+        impl_->proj.hex = hex;
+      }
+    }
+  }
+
   sync_ui_from_project();
 
   {
@@ -411,16 +1309,23 @@ bool App::init(GLFWwindow* window) {
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
   io.ConfigDockingWithShift = false;
 
-  if (std::filesystem::exists(impl_->root / "tool")) {
-    ini_path_ = (impl_->root / "tool/simple_debug.ini").string();
-    const auto legacy_ini = impl_->root / "tool/motor_debug.ini";
-    if (!std::filesystem::exists(ini_path_) && std::filesystem::exists(legacy_ini)) {
-      ini_path_ = legacy_ini.string();
-    }
-  } else {
-    ini_path_ = "simple_debug.ini";
-    if (!std::filesystem::exists(ini_path_) && std::filesystem::exists("motor_debug.ini")) {
-      ini_path_ = "motor_debug.ini";
+  {
+    // 停靠布局 ini 统一放"可写配置目录"：仓库可写就用 <repo>/tool，否则退到
+    // %APPDATA%\SimpleDebug（Windows）。旧代码从桌面快捷方式启动时会把 ini 写到
+    // 当前工作目录，甚至 C:\Windows 下。
+    std::error_code ini_ec;
+    const std::filesystem::path cfg = config_dir(impl_->root);
+    // 布局版本：本轮重排了面板尺寸（底部一行更高、连接面板更宽），老 ini 会让
+    // 用户看到旧的比例，所以换名从默认布局起步；用户再拖一次就存到新文件里。
+    ini_path_ = (cfg / "simple_debug_v2.ini").string();
+    if (!std::filesystem::exists(ini_path_, ini_ec)) {
+      const auto legacy_tool = impl_->root / "tool/motor_debug.ini";
+      const auto legacy_root = impl_->root / "motor_debug.ini";
+      if (std::filesystem::exists(legacy_tool, ini_ec)) {
+        ini_path_ = legacy_tool.string();
+      } else if (std::filesystem::exists(legacy_root, ini_ec)) {
+        ini_path_ = legacy_root.string();
+      }
     }
   }
   io.IniFilename = ini_path_.c_str();
@@ -430,10 +1335,12 @@ bool App::init(GLFWwindow* window) {
 #if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 3)
   glfwSetWindowContentScaleCallback(window, glfw_content_scale_callback);
 #endif
-  apply_ui_scale(window_content_scale(window));
-  if (std::fabs(ui_scale_ - 1.0f) < 0.01f) {
-    apply_theme();
-  }
+  // 初始化时必须无条件建一次字体：apply_ui_scale() 在"缩放没变"时会提前返回，
+  // 100% 缩放的机器上会一个字体都不加载，中文全部变成 "?"（真实踩过的坑）。
+  ui_scale_ = window_content_scale(window);
+  load_ui_prefs();  // 主题/语言要早于第一次 apply_theme，避免启动瞬间闪一下
+  apply_theme();
+  load_ui_fonts(ui_scale_);
 
   ImGui_ImplGlfw_InitForOpenGL(window, true);
   ImGui_ImplOpenGL3_Init("#version 150");
@@ -447,7 +1354,13 @@ void App::shutdown() {
   if (!impl_) {
     return;
   }
+  save_ui_prefs();
   impl_->stop_monitor();
+  // 后台任务（连接 / 器件导入）同样要在 delete impl_ 之前收掉。
+  impl_->wait_worker();
+  // 烧写线程是 detached 的：不 join 就 delete impl_ 会 use-after-free，还会留下
+  // 一个孤儿 JLink 进程。
+  impl_->flash.stop_and_join();
   {
     std::string err;
     impl_->jlink.rtt_stop(err);
@@ -469,20 +1382,54 @@ void App::apply_ui_scale(float ui_scale) {
     return;
   }
   ui_scale_ = ui_scale;
-  apply_theme();
+  apply_theme();  // 内部会基于基准样式重新 ScaleAllSizes，这里不能重复缩放
   load_ui_fonts(ui_scale);
-  if (ui_scale > 1.01f) {
-    ImGui::GetStyle().ScaleAllSizes(ui_scale);
-  }
   if (renderer_inited_) {
     ImGui_ImplOpenGL3_DestroyFontsTexture();
   }
+}
+
+void App::load_ui_prefs() {
+  // 主题与语言按用户习惯持久化；停靠布局走 ImGui 自己的 ini，这里只存这两项。
+  if (!impl_) {
+    return;
+  }
+  std::ifstream in(config_dir(impl_->root) / "ui.cfg");
+  if (!in) {
+    return;
+  }
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.rfind("theme=", 0) == 0) {
+      theme_idx_ = line.substr(6) == "light" ? 1 : 0;
+    } else if (line.rfind("lang=", 0) == 0) {
+      lang_idx_ = line.substr(5) == "en" ? 1 : 0;
+      set_lang(lang_idx_ == 1 ? Lang::En : Lang::Zh);
+    }
+  }
+}
+
+void App::save_ui_prefs() {
+  if (!impl_) {
+    return;
+  }
+  const std::filesystem::path path = config_dir(impl_->root) / "ui.cfg";
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  std::ofstream out(path, std::ios::trunc);
+  if (!out) {
+    return;
+  }
+  out << "theme=" << (theme_idx_ == 1 ? "light" : "dark") << '\n';
+  out << "lang=" << (lang_idx_ == 1 ? "en" : "zh") << '\n';
 }
 
 void App::poll_backend() {
   if (!impl_) {
     return;
   }
+
+  poll_worker();
 
   if (window_ != nullptr) {
     const float ui_scale = window_content_scale(window_);
@@ -519,19 +1466,53 @@ void App::poll_backend() {
         rtt_text_.erase(0, rtt_text_.size() - 128 * 1024);
       }
       impl_->rtt_accum.clear();
+      ++rtt_revision_;
     }
   }
 }
 
+void App::set_root_hint(const std::filesystem::path& root) {
+  g_root_hint = root;
+}
+
 std::string App::panel_window_name(const char* title_key, const char* dock_id) const {
-  return std::string(tr(title_key)) + "##" + dock_id;
+  // 用 "###" 而不是 "##"：ImGui 的窗口 ID 会把 ## 之前的可见文案算进哈希，
+  // 那样切换中英文后四个面板都变成新窗口，停靠布局全丢。
+  return std::string(tr(title_key)) + "###" + dock_id;
 }
 
 bool App::begin_panel(const char* title_key, const char* dock_id, bool* open) {
-  if (!open || !*open) {
-    return false;
-  }
   const std::string name = panel_window_name(title_key, dock_id);
+
+  // 把标签拖出去时，ImGui 按鼠标落点 + 上次尺寸摆放浮动窗口，很容易有一半落到
+  // 屏幕外（尤其从下排面板往上拖），标题栏都抓不住就等于把面板弄丢了。这里每帧
+  // 把浮动窗口夹回工作区，并给一个下限尺寸。
+  if (ImGuiWindow* w = ImGui::FindWindowByName(name.c_str())) {
+    if (w->DockId == 0) {
+      const ImGuiViewport* vp = ImGui::GetMainViewport();
+      const ImVec2 wa = vp->WorkPos;
+      const ImVec2 ws = vp->WorkSize;
+      constexpr float kMinW = 340.0f;
+      constexpr float kMinH = 240.0f;
+      ImVec2 size = w->Size;
+      ImVec2 pos = w->Pos;
+      bool moved = false;
+      if (size.x < kMinW) { size.x = (kMinW < ws.x) ? kMinW : ws.x; moved = true; }
+      if (size.y < kMinH) { size.y = (kMinH < ws.y) ? kMinH : ws.y; moved = true; }
+      if (size.x > ws.x) { size.x = ws.x; moved = true; }
+      if (size.y > ws.y) { size.y = ws.y; moved = true; }
+      if (pos.x + size.x > wa.x + ws.x) { pos.x = wa.x + ws.x - size.x; moved = true; }
+      if (pos.y + size.y > wa.y + ws.y) { pos.y = wa.y + ws.y - size.y; moved = true; }
+      if (pos.x < wa.x) { pos.x = wa.x; moved = true; }
+      if (pos.y < wa.y) { pos.y = wa.y; moved = true; }
+      if (moved) {
+        ImGui::SetWindowPos(name.c_str(), pos, ImGuiCond_Always);
+        ImGui::SetWindowSize(name.c_str(), size, ImGuiCond_Always);
+      }
+    }
+  }
+
+  // 返回值只表示"内容是否可见"；End() 由调用方无条件补上（见 draw_dock_panels）。
   return ImGui::Begin(name.c_str(), open);
 }
 
@@ -601,18 +1582,20 @@ void App::log_scope_sample_snapshot() {
   }
   std::ostringstream oss;
   oss << tr("scope_sample");
+  // 只在循环外取一次快照：last_values() 现在加锁并返回值拷贝，避免每通道取一次。
+  const std::vector<float> vals = impl_->hss.last_values();
   std::size_t vi = 0;
   for (const auto& ch : impl_->scope_channels) {
     if (!ch.enabled) {
       continue;
     }
-    if (vi >= impl_->hss.last_value_count()) {
+    if (vi >= vals.size()) {
       break;
     }
     if (vi > 0) {
       oss << " | ";
     }
-    oss << ch.name << '=' << std::setprecision(9) << impl_->hss.last_values()[vi];
+    oss << ch.name << '=' << std::setprecision(9) << vals[vi];
     ++vi;
   }
   oss << " (ok=" << impl_->hss.frames_ok() << " drop=" << impl_->hss.frames_drop()
@@ -620,6 +1603,94 @@ void App::log_scope_sample_snapshot() {
   log_event(oss.str());
   if (impl_->hss.values_look_stale()) {
     log_event(tr("scope_stale_warn"));
+  }
+}
+
+void App::start_worker(const std::string& kind, std::function<bool(std::string&)> fn) {
+  impl_->start_worker(kind, std::move(fn));
+}
+
+void App::begin_connect() {
+  if (impl_->worker_busy()) {
+    log_event(tr("busy_wait"));
+    return;
+  }
+  sync_project_from_ui();
+  target_id_valid_ = false;
+  connecting_ = true;
+  status_ = tr("state_connecting");
+  log_event(tr("connect"));
+  log_event(tr("state_connecting"));
+
+  const std::string device = device_;
+  const int speed = speed_khz_;
+  start_worker("connect", [this, device, speed](std::string& msg) {
+    if (!impl_->jlink.load(msg)) {
+      return false;
+    }
+    if (!impl_->jlink.open(msg)) {
+      return false;
+    }
+    if (!impl_->jlink.connect_swd(device.c_str(), speed, msg)) {
+      impl_->jlink.close();
+      return false;
+    }
+    std::uint32_t id = 0;
+    std::string id_err;
+    if (impl_->jlink.read_u32(0xE0042000, id, id_err)) {
+      target_id_ = id;
+      target_id_valid_ = true;
+    }
+    std::string ignore;
+    impl_->jlink.reset_and_go(ignore);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    impl_->jlink.rtt_start(ignore);
+    return true;
+  });
+}
+
+void App::import_device_list() {
+  if (impl_->worker_busy()) {
+    log_event(tr("busy_wait"));
+    return;
+  }
+  importing_devices_ = true;
+  log_event(tr("device_list_importing"));
+  const auto cache = JLinkDeviceDatabase::default_cache_path(impl_->root);
+  start_worker("devices", [this, cache](std::string& msg) {
+    return impl_->devices.export_from_jlink(cache, msg);
+  });
+}
+
+void App::poll_worker() {
+  std::string kind;
+  bool ok = false;
+  std::string msg;
+  if (!impl_->take_worker_result(kind, ok, msg)) {
+    return;
+  }
+  if (kind == "connect") {
+    connecting_ = false;
+    if (ok) {
+      state_ = State::Connected;
+      status_ = tr("state_connected");
+      log_event(status_);
+    } else {
+      state_ = State::Disconnected;
+      status_ = msg.empty() ? tr("state_disconnected") : msg;
+      log_event(status_);
+    }
+    return;
+  }
+  if (kind == "devices") {
+    importing_devices_ = false;
+    if (ok) {
+      impl_->devices.set_filter(device_filter_);
+      log_event(std::string(tr("device_list_ok")) + " (" +
+                std::to_string(impl_->devices.size()) + ")");
+    } else {
+      log_event(msg.empty() ? tr("device_list_fail") : msg);
+    }
   }
 }
 
@@ -681,6 +1752,9 @@ void App::start_flash_job() {
   sync_project_from_ui();
   std::string err;
   if (!write_flash_script(impl_->proj, impl_->root, impl_->generated_script, err)) {
+    // 脚本没写成就意味着烧录根本没开始：必须把状态退回空闲，否则界面会永远卡在“烧录中”。
+    state_ = State::Disconnected;
+    target_id_valid_ = false;
     status_ = err;
     log_event(err);
     return;
@@ -708,14 +1782,23 @@ std::string App::filtered_rtt_text() const {
 }
 
 void App::export_rtt_log() {
-  const auto path = impl_->root / "simple_debug_rtt.log";
-  std::ofstream out(path);
+  if (rtt_text_.empty()) {
+    log_event(tr("log_empty"));
+    return;
+  }
+  std::filesystem::path target;
+  if (!save_text_file_dialog(target, "simple_debug_rtt.log", impl_->root, tr("rtt_save"),
+                             "*.log", "log", tr("file_filter_log"))) {
+    log_event(tr("save_cancelled"));
+    return;
+  }
+  std::ofstream out(target);
   if (!out) {
-    log_event("RTT save failed");
+    log_event(tr("log_export_fail"));
     return;
   }
   out << rtt_text_;
-  log_event(std::string(tr("rtt_save")) + ": " + path.string());
+  log_event(std::string(tr("rtt_save")) + ": " + display_path(target));
 }
 
 void App::sync_scope_channels_to_reader() {
@@ -732,7 +1815,12 @@ void App::sync_scope_channels_to_reader() {
 void App::load_scope_symbols_from_elf() {
   std::string err;
   const auto elf = impl_->elf_path();
+  if (elf.empty()) {
+    log_event(tr("scope_need_elf"));
+    return;
+  }
   if (!load_elf_scope_symbols(elf, impl_->scope_symbols, err)) {
+    // 报错已经带了路径与原因，这里不再追加；重复调用由调用方控制频率。
     log_event(err);
     return;
   }
@@ -877,10 +1965,11 @@ void App::draw_scope_plot_context_menu() {
   ImGui::MenuItem(tr("scope_ctx_crosshair"), nullptr, &scope_plot_crosshair_);
 
   ImGui::Separator();
-  if (ImGui::MenuItem(tr("scope_ctx_pick_vars"), nullptr, false, false)) {
+  if (ImGui::MenuItem(tr("scope_ctx_pick_vars"))) {
     open_scope_var_picker_ = true;
   }
-  if (ImGui::MenuItem(tr("scope_ctx_reload_elf"), nullptr, false, false)) {
+  if (ImGui::MenuItem(tr("scope_ctx_reload_elf"))) {
+    scope_symbols_tried_ = false;
     load_scope_symbols_from_elf();
   }
   if (ImGui::MenuItem(tr("export_csv"), nullptr, false, false)) {
@@ -992,10 +2081,19 @@ void App::scope_plot_handle_user_input() {
 }
 
 void App::export_scope_csv() {
-  const auto path = impl_->root / "simple_debug_scope.csv";
+  if (plot_x_.empty() || plot_ch_.empty()) {
+    log_event(tr("csv_no_data"));
+    return;
+  }
+  std::filesystem::path path;
+  if (!save_text_file_dialog(path, "simple_debug_scope.csv", impl_->root, tr("export_csv"),
+                             "*.csv", "csv", tr("file_filter_csv"))) {
+    log_event(tr("save_cancelled"));
+    return;
+  }
   std::ofstream out(path);
   if (!out) {
-    log_event("CSV export failed");
+    log_event(std::string(tr("export_csv")) + " 失败: " + display_path(path));
     return;
   }
   out << "sample";
@@ -1015,7 +2113,81 @@ void App::export_scope_csv() {
     }
     out << "\n";
   }
-  log_event(std::string(tr("export_csv")) + ": " + path.string());
+  log_event(std::string(tr("export_csv")) + ": " + display_path(path));
+}
+
+void App::reset_dock_layout() {
+  // 重建停靠布局：先把所有面板重新显示，否则之前被"视图"隐藏的面板即使在新建的
+  // dock 节点里也仍然是隐藏状态，看起来像重置没生效。
+  show_connection_ = true;
+  show_flash_ = true;
+  show_rtt_ = true;
+  show_scope_ = true;
+  if (std::filesystem::exists(ini_path_)) {
+    std::error_code ec;
+    std::filesystem::remove(ini_path_, ec);
+  }
+  dock_layout_built_ = false;
+  ImGui::DockBuilderRemoveNode(ImGui::GetID("MainDockSpace"));
+  log_event(tr("reset_layout"));
+}
+
+void App::draw_empty_dock_hints(ImGuiID dockspace_id) {
+  ImGuiDockNode* root = ImGui::DockBuilderGetNode(dockspace_id);
+  if (root == nullptr) {
+    return;
+  }
+  // ImGui 不会回收"被拖空的中心节点"：把该节点里唯一的面板拖出去后，那块区域就
+  // 一直空着（实测占到整个窗口的 60%），用户会以为界面坏了。这里给每个空的叶子
+  // 节点挂一个提示窗口：既解释了这块空白，也提供一键恢复默认布局。
+  ImGuiDockNode* stack[16]{};
+  int top = 0;
+  stack[top++] = root;
+  while (top > 0) {
+    ImGuiDockNode* node = stack[--top];
+    for (int i = 0; i < 2; ++i) {
+      if (node->ChildNodes[i] != nullptr && top < 16) {
+        stack[top++] = node->ChildNodes[i];
+      }
+    }
+    if (node->ChildNodes[0] != nullptr || node->ChildNodes[1] != nullptr) {
+      continue;  // 还有子节点：交给子节点判断
+    }
+    if (node->Size.x < 220.0f || node->Size.y < 140.0f) {
+      continue;  // 太小的空节点不值得占一个标签
+    }
+    bool has_real_window = false;
+    for (int i = 0; i < node->Windows.Size; ++i) {
+      const char* wname = node->Windows[i]->Name;
+      if (wname != nullptr && std::strstr(wname, kDockHintMarker) == nullptr) {
+        has_real_window = true;
+        break;
+      }
+    }
+    if (has_real_window) {
+      continue;
+    }
+
+    char hint_name[128]{};
+    std::snprintf(hint_name, sizeof(hint_name), "%s%s%08X", tr("dock_empty_title"),
+                  kDockHintMarker, static_cast<unsigned>(node->ID));
+    ImGui::SetNextWindowDockID(node->ID, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(380.0f, 160.0f), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin(hint_name, nullptr,
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse)) {
+      space(4.0f);
+      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
+      ImGui::TextDisabled("%s", tr("dock_empty_hint"));
+      ImGui::PopTextWrapPos();
+      space(8.0f);
+      if (secondary_button(tr("dock_empty_reset"), ImVec2(0.0f, 0.0f), Icon::Refresh)) {
+        ImGui::End();
+        reset_dock_layout();
+        return;
+      }
+    }
+    ImGui::End();
+  }
 }
 
 void App::setup_default_dock_layout(ImGuiID dockspace_id, const ImVec2& size) {
@@ -1032,11 +2204,18 @@ void App::setup_default_dock_layout(ImGuiID dockspace_id, const ImVec2& size) {
   ImGui::DockBuilderAddNode(dockspace_id, ImGuiDockNodeFlags_DockSpace);
   ImGui::DockBuilderSetNodeSize(dockspace_id, size);
 
+  // 比例会随 DPI 缩放算歪（2532px 的 dock 空间里 0.30 只落出 410px），所以拆完
+  // 再显式给节点定尺寸：同一个 size 坐标系，结果可预期。
+  const float left_w = size.x * 0.26f;
+  const float bottom_h = size.y * 0.30f;
+
   ImGuiID dock_main = dockspace_id;
   ImGuiID dock_left =
       ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Left, 0.26f, nullptr, &dock_main);
+  ImGui::DockBuilderSetNodeSize(dock_left, ImVec2(left_w, size.y));
   ImGuiID dock_bottom =
-      ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Down, 0.32f, nullptr, &dock_main);
+      ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Down, 0.30f, nullptr, &dock_main);
+  ImGui::DockBuilderSetNodeSize(dock_bottom, ImVec2(size.x - left_w, bottom_h));
   ImGuiID dock_bottom_left =
       ImGui::DockBuilderSplitNode(dock_bottom, ImGuiDir_Left, 0.5f, nullptr, &dock_bottom);
 
@@ -1058,11 +2237,7 @@ void App::draw_menu_bar() {
       ImGui::MenuItem(tr("tab_scope"), nullptr, &show_scope_);
       ImGui::Separator();
       if (ImGui::MenuItem(tr("reset_layout"))) {
-        if (std::filesystem::exists(ini_path_)) {
-          std::filesystem::remove(ini_path_);
-        }
-        dock_layout_built_ = false;
-        ImGui::DockBuilderRemoveNode(ImGui::GetID("MainDockSpace"));
+        reset_dock_layout();
       }
       ImGui::EndMenu();
     }
@@ -1078,17 +2253,13 @@ void App::draw_menu_bar() {
     if (ImGui::BeginMenu(tr("menu_theme"))) {
       if (ImGui::MenuItem(tr("theme_dark"), nullptr, theme_idx_ == 0)) {
         theme_idx_ = 0;
-        apply_theme();
-        if (ui_scale_ > 1.01f) {
-          ImGui::GetStyle().ScaleAllSizes(ui_scale_);
-        }
+        apply_theme();  // 缩放由 apply_theme 内部基于基准样式完成
+        save_ui_prefs();
       }
       if (ImGui::MenuItem(tr("theme_light"), nullptr, theme_idx_ == 1)) {
         theme_idx_ = 1;
         apply_theme();
-        if (ui_scale_ > 1.01f) {
-          ImGui::GetStyle().ScaleAllSizes(ui_scale_);
-        }
+        save_ui_prefs();
       }
       ImGui::EndMenu();
     }
@@ -1096,12 +2267,40 @@ void App::draw_menu_bar() {
       if (ImGui::MenuItem("中文", nullptr, lang_idx_ == 0)) {
         lang_idx_ = 0;
         set_lang(Lang::Zh);
+        save_ui_prefs();
       }
       if (ImGui::MenuItem("English", nullptr, lang_idx_ == 1)) {
         lang_idx_ = 1;
         set_lang(Lang::En);
+        save_ui_prefs();
       }
       ImGui::EndMenu();
+    }
+    // 右侧常驻状态：器件 + 会话状态，省得每次都去左边面板看。
+    {
+      const char* state_text = tr("state_disconnected");
+      if (state_ == State::Flashing) {
+        state_text = tr("state_flashing");
+      } else if (state_ == State::Monitoring) {
+        state_text = tr("state_monitoring");
+      } else if (state_ == State::Connected) {
+        state_text = tr("state_connected");
+      }
+      char buf[192];
+      std::snprintf(buf, sizeof(buf), "%s   ·   %s", device_, state_text);
+      const float text_w = ImGui::CalcTextSize(buf).x;
+      const float win_w = ImGui::GetWindowWidth();
+      if (win_w > text_w + 320.0f) {
+        const float right_x = ImGui::GetWindowContentRegionMax().x - text_w - 18.0f;
+        if (right_x > ImGui::GetCursorPosX()) {
+          ImGui::SameLine(right_x);
+        } else {
+          ImGui::SameLine();
+        }
+        ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text_muted);
+        ImGui::TextUnformatted(buf);
+        ImGui::PopStyleColor();
+      }
     }
     ImGui::EndMenuBar();
   }
@@ -1112,68 +2311,74 @@ void App::draw_device_selector() {
   ImGui::TextUnformatted(tr("target_device"));
   if (db.empty()) {
     ImGui::TextDisabled("%s", tr("device_list_missing"));
-    if (ImGui::Button(tr("device_list_import"))) {
-      std::string err;
-      const auto cache = JLinkDeviceDatabase::default_cache_path(impl_->root);
-      if (impl_->devices.export_from_jlink(cache, err)) {
-        impl_->devices.set_filter(device_filter_);
-        log_event(std::string(tr("device_list_ok")) + " (" +
-                  std::to_string(impl_->devices.size()) + ")");
-      } else {
-        log_event(err);
-      }
+    ImGui::BeginDisabled(importing_devices_);
+    if (ImGui::Button(importing_devices_ ? tr("device_list_importing")
+                                         : tr("device_list_import"))) {
+      import_device_list();
     }
+    ImGui::EndDisabled();
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputText("##device_manual", device_, sizeof(device_));
     return;
   }
 
-  ImGui::SetNextItemWidth(-1.0f);
-  if (ImGui::InputTextWithHint("##devfilter", tr("device_filter_hint"), device_filter_,
-                               sizeof(device_filter_))) {
-    db.set_filter(device_filter_);
-  }
-
+  // 搜索框放进下拉弹窗里：1.3 万条器件在一个独立输入框里过滤、列表却在另一个
+  // 弹窗里，是旧版最别扭的地方。现在打开下拉就能边打字边看结果。
   const char* preview = device_[0] != '\0' ? device_ : tr("device_select_hint");
   ImGui::SetNextItemWidth(-1.0f);
-  if (ImGui::BeginCombo("##device_combo", preview)) {
+  if (ImGui::BeginCombo("##device_combo", preview,
+                        ImGuiComboFlags_HeightLarge | ImGuiComboFlags_PopupAlignLeft)) {
+    if (ImGui::IsWindowAppearing()) {
+      device_filter_[0] = '\0';
+      db.set_filter("");
+      ImGui::SetKeyboardFocusHere();
+    }
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::InputTextWithHint("##devfilter", tr("device_filter_hint"), device_filter_,
+                                 sizeof(device_filter_))) {
+      db.set_filter(device_filter_);
+    }
+    ImGui::Separator();
+
     const auto& idxs = db.filtered_indices();
-    constexpr int kShowMax = 400;
-    const int n = static_cast<int>(idxs.size() > kShowMax ? kShowMax : idxs.size());
-    ImGuiListClipper clipper;
-    clipper.Begin(n);
-    while (clipper.Step()) {
-      for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
-        const auto& e = db.entries()[static_cast<std::size_t>(idxs[static_cast<std::size_t>(row)])];
-        const bool selected = (e.name == device_);
-        char label[192];
-        snprintf(label, sizeof(label), "%s — %s", e.vendor.c_str(), e.name.c_str());
-        if (ImGui::Selectable(label, selected)) {
-          snprintf(device_, sizeof(device_), "%s", e.name.c_str());
-        }
-        if (selected) {
-          ImGui::SetItemDefaultFocus();
+    if (idxs.empty()) {
+      ImGui::TextDisabled("%s", tr("device_filter_empty"));
+    } else {
+      constexpr int kShowMax = 2000;
+      const int n = static_cast<int>(idxs.size() > kShowMax ? kShowMax : idxs.size());
+      ImGuiListClipper clipper;
+      clipper.Begin(n);
+      while (clipper.Step()) {
+        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+          const auto& e =
+              db.entries()[static_cast<std::size_t>(idxs[static_cast<std::size_t>(row)])];
+          const bool selected = (e.name == device_);
+          char label[192];
+          snprintf(label, sizeof(label), "%s — %s", e.vendor.c_str(), e.name.c_str());
+          if (ImGui::Selectable(label, selected)) {
+            snprintf(device_, sizeof(device_), "%s", e.name.c_str());
+            ImGui::CloseCurrentPopup();
+          }
+          ImGui::SetItemTooltip("%s", label);
+          if (selected) {
+            ImGui::SetItemDefaultFocus();
+          }
         }
       }
-    }
-    if (idxs.size() > kShowMax) {
-      ImGui::TextDisabled("%s (%zu)", tr("device_filter_more"),
-                          idxs.size() - static_cast<std::size_t>(kShowMax));
+      if (static_cast<int>(idxs.size()) > kShowMax) {
+        ImGui::TextDisabled("%s (%zu)", tr("device_filter_more"),
+                            idxs.size() - static_cast<std::size_t>(kShowMax));
+      }
     }
     ImGui::EndCombo();
   }
 
-  if (ImGui::Button(tr("device_list_refresh"))) {
-    std::string err;
-    const auto cache = JLinkDeviceDatabase::default_cache_path(impl_->root);
-    if (impl_->devices.export_from_jlink(cache, err)) {
-      impl_->devices.set_filter(device_filter_);
-      log_event(std::string(tr("device_list_ok")) + " (" +
-                std::to_string(impl_->devices.size()) + ")");
-    } else {
-      log_event(err);
-    }
+  ImGui::BeginDisabled(importing_devices_);
+  if (ImGui::Button(importing_devices_ ? tr("device_list_importing")
+                                       : tr("device_list_refresh"))) {
+    import_device_list();
   }
+  ImGui::EndDisabled();
 }
 
 void App::draw_connection_panel() {
@@ -1181,48 +2386,65 @@ void App::draw_connection_panel() {
   const bool monitoring = state_ == State::Monitoring;
   const bool flashing = state_ == State::Flashing;
   const bool can_monitor = session;
-  const float btn_h = ImGui::GetFrameHeight();
-  const ImVec2 btn_size(-1.0f, btn_h);
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const float gap = style.ItemSpacing.x;
+  const float btn_h = 34.0f;
+  const ImVec2 full(-1.0f, btn_h);
+  const float half_w = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
 
+  // 面板被压矮时（窗口拉小或停靠节点被挤），上半部分必须能滚动，
+  // 否则「会话」卡片会被直接裁掉、又翻不到；底部日志保留固定最小高度。
+  const float log_min = 110.0f;
+  const float top_h =
+      std::max(150.0f, ImGui::GetContentRegionAvail().y - log_min - gap * 2.0f);
+  ImGui::BeginChild("conn_scroll", ImVec2(0.0f, top_h), ImGuiChildFlags_None,
+                    ImGuiWindowFlags_NoBackground);
+
+  // 顶部状态徽章：一眼看出当前处于哪种状态，不用去读下面的文字。
+  {
+    const char* label = tr("state_disconnected");
+    ImVec4 color = g_pal.text_muted;
+    if (connecting_) {
+      label = tr("state_connecting");
+      color = g_pal.accent;
+    } else if (flashing) {
+      label = tr("state_flashing");
+      color = g_pal.warn;
+    } else if (monitoring) {
+      label = tr("state_monitoring");
+      color = g_pal.success;
+    } else if (session) {
+      label = tr("state_connected");
+      color = g_pal.accent;
+    }
+    status_pill(label, color);
+  }
+  space(12);
+
+  // ---- 目标连接 ----
+  begin_card("conn_target_card", 0.0f);
+  section_header(tr("target_info"));
   draw_device_selector();
-  labeled_input_int(tr("speed_khz"), "##conn_speed", &speed_khz_);
+  labeled_input_int(tr("speed_khz"), "##conn_speed", &speed_khz_, 100, 1000,
+                    tr("speed_hint"));
   if (speed_khz_ < 100) {
     speed_khz_ = 100;
   }
-  ImGui::Spacing();
-
-  if (ImGui::Button(tr("connect"), btn_size)) {
-    sync_project_from_ui();
-    std::string err;
-    target_id_valid_ = false;
-    log_event(tr("connect"));
-    if (!impl_->jlink.load(err)) {
-      status_ = err;
-      log_event(err);
-    } else if (!impl_->jlink.open(err)) {
-      status_ = err;
-      log_event(err);
-    } else if (!impl_->jlink.connect_swd(device_, speed_khz_, err)) {
-      status_ = err;
-      log_event(err);
-      impl_->jlink.close();
-    } else {
-      std::uint32_t id = 0;
-      if (impl_->jlink.read_u32(0xE0042000, id, err)) {
-        target_id_ = id;
-        target_id_valid_ = true;
-      }
-      impl_->jlink.reset_and_go(err);
-      std::this_thread::sleep_for(std::chrono::milliseconds(200));
-      impl_->jlink.rtt_start(err);
-      state_ = State::Connected;
-      status_ = tr("state_connected");
-      log_event(status_);
-    }
+  space(6);
+  // 连接放到后台线程：无探针时 SEGGER 会弹自己的探针选择框，旧版会把整个界面
+  // 卡住十几秒到半分钟，用户以为程序死了。
+  ImGui::BeginDisabled(connecting_ || session || impl_->worker_busy());
+  if (primary_button(connecting_ ? tr("state_connecting") : tr("connect"), full, Icon::Plug)) {
+    begin_connect();
   }
+  ImGui::EndDisabled();
+  end_card();
+  space(10);
 
+  // ---- 会话控制 ----
+  begin_card("conn_actions_card", 0.0f);
   ImGui::BeginDisabled(!session);
-  if (ImGui::Button(tr("disconnect"), btn_size)) {
+  if (secondary_button(tr("disconnect"), ImVec2(half_w, btn_h), Icon::X)) {
     impl_->stop_monitor();
     {
       std::string err;
@@ -1237,8 +2459,9 @@ void App::draw_connection_panel() {
   ImGui::EndDisabled();
 
   ImGui::BeginDisabled(!can_monitor);
-  if (ImGui::Button(monitoring ? tr("monitor_stop") : tr("monitor_start"),
-                    btn_size)) {
+  ImGui::SameLine(0.0f, gap);
+  if (secondary_button(monitoring ? tr("monitor_stop") : tr("monitor_start"),
+                       ImVec2(half_w, btn_h), monitoring ? Icon::Stop : Icon::Play)) {
     if (monitoring) {
       impl_->stop_monitor();
       state_ = State::Connected;
@@ -1293,8 +2516,9 @@ void App::draw_connection_panel() {
   }
   ImGui::EndDisabled();
 
+  space(8);
   ImGui::BeginDisabled(flashing);
-  if (ImGui::Button(tr("flash"), btn_size)) {
+  if (secondary_button(tr("flash"), full, Icon::Bolt)) {
     show_flash_ = true;
     focus_panel("tab_flash", "panel_flash");
     impl_->stop_monitor();
@@ -1304,73 +2528,106 @@ void App::draw_connection_panel() {
     start_flash_job();
   }
   ImGui::EndDisabled();
+  end_card();
+  space(10);
 
-  ImGui::Spacing();
-  ImGui::Separator();
-  ImGui::TextDisabled("%s", tr("target_info"));
-  const char* sess =
-      monitoring ? tr("state_monitoring")
-                 : (session ? tr("state_connected") : tr("state_disconnected"));
-  ImGui::Text("%s: %s", tr("target_session"), sess);
-  ImGui::Text("%s: %s", tr("target_device"), device_);
-  if (target_id_valid_) {
-    ImGui::Text("%s: 0x%08X", tr("target_id"), target_id_);
-  } else {
-    ImGui::Text("%s: %s", tr("target_id"), tr("id_unknown"));
-  }
-  ImGui::TextWrapped("%s: %s", tr("target_hex"), hex_path_);
-  ImGui::TextWrapped("%s: %s", tr("target_elf"), elf_path_);
-  ImGui::Spacing();
-  ImGui::TextWrapped("%s", status_.c_str());
+  // ---- 会话信息 ----
+  begin_card("conn_info_card", 0.0f);
+  section_header(tr("target_session"));
+  kv_row(tr("target_device"), device_);
+  kv_row(tr("target_id"), target_id_valid_ ? format_hex32(target_id_) : tr("id_unknown"));
+  kv_row("HEX", hex_path_);
+  kv_row("ELF", elf_path_);
+  space(6);
+  // status_ 是缓存的字符串，切语言后不会自己更新；空闲态直接用当前语言的文案。
+  const std::string session_text =
+      (state_ == State::Disconnected && !impl_->jlink.is_open()) ? tr("state_disconnected")
+                                                                : status_;
+  ImGui::PushTextWrapPos(0.0f);
+  ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text_muted);
+  ImGui::TextUnformatted(session_text.c_str());
+  ImGui::PopStyleColor();
+  ImGui::PopTextWrapPos();
+  end_card();
 
-  ImGui::Spacing();
-  const float log_h = 140.0f;
-  if (ImGui::GetContentRegionAvail().y > log_h + 40.0f) {
-    draw_operation_log(log_h);
-  }
+  ImGui::EndChild();
+  ImGui::Dummy(ImVec2(0.0f, gap));
+  draw_operation_log(std::max(60.0f, ImGui::GetContentRegionAvail().y));
 }
 
 void App::draw_flash_panel() {
+  const ImGuiStyle& style = ImGui::GetStyle();
   const ImVec2 avail = ImGui::GetContentRegionAvail();
   const float panel_w = avail.x;
-  const float ctrl_start_y = ImGui::GetCursorPosY();
-
-  ImGui::TextDisabled("%s", tr("menu_project"));
-  draw_device_selector();
-  labeled_input_int(tr("speed_khz"), "##speed", &speed_khz_);
-  if (speed_khz_ < 100) {
-    speed_khz_ = 100;
-  }
+  const float btn_h = 34.0f;
   const auto& repo = impl_->root;
-  labeled_path_with_browse(
-      tr("target_hex"), "##hex", hex_path_, sizeof(hex_path_), tr("browse"), repo,
-      [&repo](std::filesystem::path& p, std::string& e) {
-        return pick_hex_file(p, e, repo);
-      },
-      [this](const std::string& err) {
-        log_event(err.empty() ? tr("pick_hex_failed") : err);
-      });
-  labeled_path_with_browse(
-      tr("target_elf"), "##elf", elf_path_, sizeof(elf_path_), tr("browse"), repo,
-      [&repo](std::filesystem::path& p, std::string& e) {
-        return pick_elf_file(p, e, repo);
-      },
-      [this](const std::string& err) {
-        log_event(err.empty() ? tr("pick_elf_failed") : err);
-      });
 
-  ImGui::Spacing();
-  ImGui::TextDisabled("%s", tr("flash_options"));
-  draw_checkbox_row_3(tr("opt_erase"), &flash_erase_, tr("opt_verify"), &flash_verify_,
-                      tr("opt_run"), &flash_run_, panel_w);
+  // 底部动作条永远可见：烧录是这一页的主操作，绝不能因为窗口矮一点就要滚动才找得到。
+  const float bar_h = btn_h + style.ItemSpacing.y;
+  // 内容区高度必须给底部动作条留足位置：面板被压矮时把内容区让出来，
+  // 而不是用固定 120px 把「开始烧录」顶到面板外面去。
+  const float content_h = std::max(60.0f, avail.y - bar_h);
 
-  const float btn_h = ImGui::GetFrameHeight();
-  if (ImGui::Button(tr("opt_download_only"), ImVec2(-1.0f, btn_h))) {
+  ImGui::BeginChild("flash_scroll", ImVec2(0.0f, content_h), ImGuiChildFlags_None,
+                    ImGuiWindowFlags_NoScrollWithMouse);
+  {
+    // 器件/速度只在「连接」面板设置，这里只显示当前值，避免两处各改一样的字段。
+    begin_card("flash_target_card", 0.0f);
+    section_header(tr("menu_project"));
+    kv_row(tr("target_device"), device_);
+    kv_row(tr("speed_khz"), std::to_string(speed_khz_));
+    text_small(tr("flash_target_hint"));
+    end_card();
+    space(8);
+
+    begin_card("flash_files_card", 0.0f);
+    section_header(tr("target_info"));
+    labeled_path_with_browse(
+        tr("target_hex"), "##hex", hex_path_, sizeof(hex_path_), tr("browse"), repo,
+        [this, repo](std::filesystem::path& p, std::string& e) {
+          return pick_hex_file(p, e, repo, std::filesystem::path(hex_path_),
+                               tr("pick_hex_title"));
+        },
+        [this](const std::string& err) {
+          log_event(err.empty() ? tr("pick_hex_failed") : err);
+        });
+    labeled_path_with_browse(
+        tr("target_elf"), "##elf", elf_path_, sizeof(elf_path_), tr("browse"), repo,
+        [this, repo](std::filesystem::path& p, std::string& e) {
+          return pick_elf_file(p, e, repo, std::filesystem::path(elf_path_),
+                               tr("pick_elf_title"));
+        },
+        [this](const std::string& err) {
+          log_event(err.empty() ? tr("pick_elf_failed") : err);
+        });
+    end_card();
+    space(8);
+
+    begin_card("flash_options_card", 0.0f);
+    section_header(tr("flash_options"));
+    draw_checkbox_row_3(tr("opt_erase"), &flash_erase_, tr("opt_verify"), &flash_verify_,
+                        tr("opt_run"), &flash_run_, panel_w - 4.0f);
+    end_card();
+
+    space(8);
+    const float log_h = std::max(90.0f, ImGui::GetContentRegionAvail().y - style.ItemSpacing.y);
+    draw_operation_log(log_h);
+  }
+  ImGui::EndChild();
+
+  // ---- 固定动作条 ----
+  const float gap = style.ItemSpacing.x;
+  const float dl_w = std::max(110.0f, ImGui::CalcTextSize(tr("opt_download_only")).x + 64.0f);
+  ImGui::BeginDisabled(connecting_ || impl_->worker_busy() || state_ == State::Flashing);
+  if (secondary_button(tr("opt_download_only"), ImVec2(dl_w, btn_h), Icon::Download)) {
     flash_erase_ = false;
     flash_verify_ = false;
     flash_run_ = false;
   }
-  if (ImGui::Button(tr("flash_btn"), ImVec2(-1.0f, btn_h))) {
+  ImGui::EndDisabled();
+  ImGui::SameLine(0.0f, gap);
+  ImGui::BeginDisabled(connecting_ || impl_->worker_busy() || state_ == State::Flashing);
+  if (primary_button(tr("flash_btn"), ImVec2(-1.0f, btn_h), Icon::Bolt)) {
     impl_->stop_monitor();
     impl_->jlink.close();
     target_id_valid_ = false;
@@ -1378,53 +2635,93 @@ void App::draw_flash_panel() {
     status_ = tr("state_flashing");
     start_flash_job();
   }
-
-  ImGui::Spacing();
-  const float ctrl_h = ImGui::GetCursorPosY() - ctrl_start_y + ImGui::GetStyle().ItemSpacing.y;
-  const float log_h = avail.y - ctrl_h;
-  draw_operation_log(log_h > 32.0f ? log_h : 32.0f);
+  ImGui::EndDisabled();
 }
 
 void App::draw_operation_log(float height) {
-  ImGui::TextDisabled("%s", tr("log_title"));
-  const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const float gap = style.ItemSpacing.x;
   const float btn_h = ImGui::GetFrameHeight();
-  const float row_w = ImGui::GetContentRegionAvail().x;
-  const ImVec2 btn_sz = text_button_size(tr("log_copy"), 52.0f);
+  // 三个次要动作挤成图标按钮：有 tooltip，标题行已经说明这是"操作日志"。
+  const float icon_btn_w = btn_h + 10.0f;
+  const float total_w = icon_btn_w * 3.0f + gap * 2.0f;
 
-  if (row_w < btn_sz.x * 3.0f + gap * 2.0f) {
-    if (ImGui::Button(tr("log_copy"), ImVec2(-1.0f, btn_h))) {
+  // 标题和按钮同一行，按钮靠右。
+  ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text_muted);
+  ImGui::TextUnformatted(tr("log_title"));
+  ImGui::PopStyleColor();
+  // 右对齐要用"窗口内容区右边界 - 按钮组宽度"作 SameLine 的偏移，
+  // 不能拿 GetContentRegionAvail() 拼：SameLine 之后再取，量到的是从标题末尾
+  // 到右边的距离，算出来的起点会落到标题身上（按钮压文字）。
+  const float content_right = ImGui::GetWindowContentRegionMax().x;
+  if (content_right - ImGui::GetCursorPosX() > total_w + 16.0f) {
+    ImGui::SameLine(content_right - total_w);
+    if (secondary_button("##log_copy", ImVec2(icon_btn_w, btn_h), Icon::Copy)) {
       copy_operation_log();
     }
-    if (ImGui::Button(tr("log_export"), ImVec2(-1.0f, btn_h))) {
-      export_operation_log();
-    }
-    if (ImGui::Button(tr("log_clear"), ImVec2(-1.0f, btn_h))) {
-      clear_operation_log();
-    }
-  } else {
-    if (ImGui::Button(tr("log_copy"), btn_sz)) {
-      copy_operation_log();
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("%s", tr("log_copy"));
     }
     ImGui::SameLine(0.0f, gap);
-    if (ImGui::Button(tr("log_export"), btn_sz)) {
+    if (secondary_button("##log_export", ImVec2(icon_btn_w, btn_h), Icon::Download)) {
       export_operation_log();
     }
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("%s", tr("log_export"));
+    }
     ImGui::SameLine(0.0f, gap);
-    if (ImGui::Button(tr("log_clear"), btn_sz)) {
+    if (secondary_button("##log_clear", ImVec2(icon_btn_w, btn_h), Icon::Trash)) {
       clear_operation_log();
+    }
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("%s", tr("log_clear"));
     }
   }
 
-  ImGui::BeginChild("operation_log", ImVec2(-1.0f, height), true,
+  space(4);
+  ImGui::PushFont(g_font_mono);
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, g_pal.surface);
+  ImGui::PushStyleColor(ImGuiCol_Border, g_pal.border);
+  ImGui::BeginChild("operation_log", ImVec2(-1.0f, height), ImGuiChildFlags_None,
                     ImGuiWindowFlags_HorizontalScrollbar);
-  for (const auto& line : flash_log_) {
-    ImGui::TextUnformatted(line.c_str());
-  }
-  if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) {
-    ImGui::SetScrollHereY(1.0f);
+  if (flash_log_.empty()) {
+    ImGui::PopFont();
+    empty_hint(Icon::Info, tr("log_empty_title"), tr("log_empty_sub"), nullptr);
+    ImGui::PushFont(g_font_mono);
+  } else {
+    const float scroll_max_prev = ImGui::GetScrollMaxY();
+    const bool stick_bottom =
+        scroll_max_prev <= 0.0f || ImGui::GetScrollY() >= scroll_max_prev - 1.0f;
+    {
+      // 日志可能上万行，用 clipper 只画可见行。
+      ImGuiListClipper clipper;
+      clipper.Begin(static_cast<int>(flash_log_.size()));
+      while (clipper.Step()) {
+        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+          const std::string& line = flash_log_[static_cast<std::size_t>(i)];
+          // 带 [hh:mm:ss] 前缀的是本程序自己的事件，其余是 J-Link 命令行回显。
+          // 两者混在一起时，回显会把事件淹没，所以把回显压暗一档。
+          const bool is_event = !line.empty() && line[0] == '[';
+          if (!is_event) {
+            ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text_muted);
+          }
+          ImGui::TextUnformatted(line.c_str());
+          if (!is_event) {
+            ImGui::PopStyleColor();
+          }
+        }
+      }
+    }
+    if (stick_bottom) {
+      ImGui::SetScrollHereY(1.0f);
+    }
   }
   ImGui::EndChild();
+  ImGui::PopStyleColor(2);
+  ImGui::PopStyleVar(2);
+  ImGui::PopFont();
 }
 
 void App::draw_rtt_panel() {
@@ -1432,65 +2729,123 @@ void App::draw_rtt_panel() {
   const ImGuiStyle& style = ImGui::GetStyle();
   const float gap = style.ItemSpacing.x;
   const float row_w = avail.x;
-  const float btn_h = ImGui::GetFrameHeight();
-  const float half_w = (row_w - gap) * 0.5f;
-  const float footer_h =
-      btn_h + style.ItemSpacing.y + btn_h + style.ItemSpacing.y + btn_h + style.ItemSpacing.y * 2.0f;
-  const float log_h = std::max(32.0f, avail.y - footer_h);
+  const float btn_h = 26.0f;
+  // 底部两行：过滤框 + 发送框，高度必须两行都算进去。
+  const float footer_h = ImGui::GetFrameHeight() * 2.0f + style.ItemSpacing.y * 3.0f + 4.0f;
 
-  const std::string shown = filtered_rtt_text();
-  ImGui::BeginChild("rtt", ImVec2(avail.x, log_h), true, ImGuiWindowFlags_HorizontalScrollbar);
-  const float scroll_max_prev = ImGui::GetScrollMaxY();
-  const bool stick_bottom =
-      scroll_max_prev <= 0.0f || ImGui::GetScrollY() >= scroll_max_prev - 1.0f;
-  if (!shown.empty()) {
-    const float wrap_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    const ImVec2 text_sz =
-        ImGui::CalcTextSize(shown.c_str(), shown.c_str() + shown.size(), false, wrap_w);
-    const float inner_h = ImGui::GetContentRegionAvail().y;
-    if (text_sz.y < inner_h) {
-      ImGui::Dummy(ImVec2(0.0f, inner_h - text_sz.y));
-    }
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap_w);
-    ImGui::TextUnformatted(shown.c_str());
-    ImGui::PopTextWrapPos();
-  }
-  if (stick_bottom) {
-    ImGui::SetScrollHereY(1.0f);
-  }
-  ImGui::EndChild();
-
-  if (row_w < 200.0f) {
-    if (ImGui::Button(tr("rtt_clear"), ImVec2(-1.0f, btn_h))) {
+  // 标题 + 右侧图标按钮（和日志面板保持同一套排版）
+  const float icon_btn_w = ImGui::GetFrameHeight() + 10.0f;
+  const float total_w = icon_btn_w * 2.0f + gap;
+  ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text_muted);
+  ImGui::TextUnformatted("RTT");
+  ImGui::PopStyleColor();
+  const float line_start = ImGui::GetCursorPosX();
+  (void)line_start;
+  const float content_right = ImGui::GetWindowContentRegionMax().x;
+  if (content_right - ImGui::GetCursorPosX() > total_w + 16.0f) {
+    ImGui::SameLine(content_right - total_w);
+    if (secondary_button("##rtt_clear", ImVec2(icon_btn_w, ImGui::GetFrameHeight()), Icon::Trash)) {
       rtt_text_.clear();
       std::lock_guard<std::mutex> lock(impl_->rtt_mu);
       impl_->rtt_accum.clear();
+      ++rtt_revision_;
     }
-    if (ImGui::Button(tr("rtt_save"), ImVec2(-1.0f, btn_h))) {
-      export_rtt_log();
-    }
-  } else {
-    if (ImGui::Button(tr("rtt_clear"), ImVec2(half_w, btn_h))) {
-      rtt_text_.clear();
-      std::lock_guard<std::mutex> lock(impl_->rtt_mu);
-      impl_->rtt_accum.clear();
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("%s", tr("rtt_clear"));
     }
     ImGui::SameLine(0.0f, gap);
-    if (ImGui::Button(tr("rtt_save"), ImVec2(half_w, btn_h))) {
+    if (secondary_button("##rtt_save", ImVec2(icon_btn_w, ImGui::GetFrameHeight()), Icon::Save)) {
       export_rtt_log();
     }
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("%s", tr("rtt_save"));
+    }
   }
-  labeled_input_text(tr("rtt_filter"), "##rtt_filter", rtt_filter_, sizeof(rtt_filter_));
 
-  static const char kSend[] = "Send";
+  const std::string shown = filtered_rtt_text();
+  // 切行只在文本或过滤器变化时做一次：旧实现每帧对整段文本（最多 256KB）做
+  // CalcTextSize + TextUnformatted，RTT 刷屏时帧率会塌到个位数。
+  const std::string filter_now = rtt_filter_;
+  if (rtt_lines_revision_ != rtt_revision_ || rtt_lines_filter_ != filter_now) {
+    rtt_lines_.clear();
+    std::size_t pos = 0;
+    while (pos <= shown.size()) {
+      const std::size_t nl = shown.find('\n', pos);
+      const std::size_t end = nl == std::string::npos ? shown.size() : nl;
+      rtt_lines_.emplace_back(shown.substr(pos, end - pos));
+      if (nl == std::string::npos) {
+        break;
+      }
+      pos = nl + 1;
+    }
+    if (rtt_lines_.empty()) {
+      rtt_lines_.emplace_back();
+    }
+    rtt_lines_revision_ = rtt_revision_;
+    rtt_lines_filter_ = filter_now;
+  }
+
+  ImGui::PushFont(g_font_mono);
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, g_pal.surface);
+  // 底部的过滤/发送两行永远贴面板底：面板再矮也不能被挤到窗口外面去
+  // （1366x768 最大化时旧版把 Send 按钮压到了任务栏下面，点都点不到）。
+  const float body_top = ImGui::GetCursorPosY();
+  const float panel_bottom = ImGui::GetWindowHeight() - style.WindowPadding.y;
+  // 面板矮到连底部两行都放不下时，宁可不画过滤/发送行（日志占满），
+  // 也不要把它们画到面板下边界外面去 —— 那样既点不到又遮挡相邻面板。
+  const bool footer_fits =
+      (panel_bottom - footer_h - style.ItemSpacing.y) >= body_top + 28.0f;
+  const float footer_top =
+      footer_fits ? (panel_bottom - footer_h - style.ItemSpacing.y) : panel_bottom;
+  const float log_h = std::max(28.0f, footer_top - body_top - style.ItemSpacing.y);
+  ImGui::BeginChild("rtt", ImVec2(0.0f, log_h), ImGuiChildFlags_None,
+                    ImGuiWindowFlags_HorizontalScrollbar);
+  if (shown.empty()) {
+    ImGui::PopFont();
+    empty_hint(Icon::Wave, tr("rtt_empty_title"), tr("rtt_empty_sub"), nullptr);
+    ImGui::PushFont(g_font_mono);
+  } else {
+    const float scroll_max_prev = ImGui::GetScrollMaxY();
+    const bool stick_bottom =
+        scroll_max_prev <= 0.0f || ImGui::GetScrollY() >= scroll_max_prev - 1.0f;
+    {
+      // 不换行 + 虚拟化：只绘制滚动进视野的行，长日志也不再拖慢整帧。
+      ImGuiListClipper clipper;
+      clipper.Begin(static_cast<int>(rtt_lines_.size()));
+      while (clipper.Step()) {
+        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+          ImGui::TextUnformatted(rtt_lines_[static_cast<std::size_t>(i)].c_str());
+        }
+      }
+    }
+    if (stick_bottom) {
+      ImGui::SetScrollHereY(1.0f);
+    }
+  }
+  ImGui::EndChild();
+  ImGui::PopStyleColor();
+  ImGui::PopStyleVar(2);
+  ImGui::PopFont();
+
+  if (footer_fits) {
+  ImGui::SetCursorPosY(footer_top);
+  ImGui::TextDisabled("%s", tr("rtt_filter"));
+  ImGui::SetNextItemWidth(-1.0f);
+  ImGui::InputTextWithHint("##rtt_filter", tr("rtt_filter_hint"), rtt_filter_,
+                           sizeof(rtt_filter_));
+
   draw_input_with_button(
-      "##rtt_in", rtt_input_, sizeof(rtt_input_), kSend, "send",
+      "##rtt_in", rtt_input_, sizeof(rtt_input_), tr("send"), "send",
       [this]() {
         std::string s = rtt_input_;
         s.push_back('\n');
         impl_->jlink.rtt_write(0, s.c_str(), static_cast<int>(s.size()));
         rtt_input_[0] = '\0';
-      });
+      },
+      tr("rtt_send_hint"));
+  }
 }
 
 namespace {
@@ -1694,20 +3049,59 @@ bool draw_scope_var_tree_node(ScopeVarTreeNode& node, const std::string& label, 
 
 void App::draw_scope_var_picker() {
   if (open_scope_var_picker_) {
-    ImGui::OpenPopup("scope_var_modal");
+    ImGui::OpenPopup("###scope_var_modal");
     open_scope_var_picker_ = false;
+    // 打开时只尝试解析一次：旧版在弹窗里每帧调 load_scope_symbols_from_elf()，
+    // 解析失败就每帧写一行日志，几秒钟就把操作日志刷满，还白烧 CPU。
+    scope_symbols_tried_ = false;
   }
 
-  ImGui::SetNextWindowSize(ImVec2(640.0f, 560.0f), ImGuiCond_FirstUseEver);
-  if (!ImGui::BeginPopupModal("scope_var_modal", nullptr, ImGuiWindowFlags_None)) {
+  // 固定初始尺寸，不用 AutoFit：窗口内容高度依赖"可用高度"（列表吃掉剩余空间），
+  // 而 AutoFit 又依赖内容尺寸，两者会互相锁死——弹窗会缩成 30px 宽的一条竖条。
+  // 给了显式尺寸后，用户拖动右下角放大时是"列表变长"，不会再留一片空白。
+  ImGui::SetNextWindowSize(ImVec2(660.0f, 480.0f), ImGuiCond_Appearing);
+  if (!ImGui::BeginPopupModal(tr("scope_pick_title"), nullptr,
+                              ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings)) {
     return;
   }
 
-  if (impl_->scope_symbols.empty()) {
-    load_scope_symbols_from_elf();
+  if (ImGui::IsWindowAppearing()) {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const ImVec2 target(660.0f, 480.0f);
+    ImGui::SetWindowPos(ImVec2(vp->Pos.x + (vp->Size.x - target.x) * 0.5f,
+                               vp->Pos.y + (vp->Size.y - target.y) * 0.5f));
   }
 
+  // 自绘标题行：标题 + 右上角关闭。
+  {
+    const float close_w = ImGui::GetFrameHeight() + 10.0f;
+    ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text);
+    ImGui::TextUnformatted(tr("scope_pick_heading"));
+    ImGui::PopStyleColor();
+    if (ImGui::GetWindowContentRegionMax().x - ImGui::GetCursorPosX() > close_w + 16.0f) {
+      ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - close_w);
+      if (secondary_button("##scope_pick_close", ImVec2(close_w, ImGui::GetFrameHeight()),
+                           Icon::X)) {
+        ImGui::CloseCurrentPopup();
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("close"));
+      }
+    }
+    ImGui::Separator();
+  }
+
+  if (!scope_symbols_tried_) {
+    scope_symbols_tried_ = true;
+    scope_symbols_tried_path_ = elf_path_;
+    if (impl_->scope_symbols.empty()) {
+      load_scope_symbols_from_elf();
+    }
+  }
+
+  ImGui::PushTextWrapPos(0.0f);
   ImGui::TextDisabled("%s: %s", tr("target_elf"), elf_path_);
+  ImGui::PopTextWrapPos();
   ImGui::SetNextItemWidth(-1.0f);
   ImGui::InputTextWithHint("##scope_filt", tr("scope_filter_hint"), scope_sym_filter_,
                            sizeof(scope_sym_filter_));
@@ -1719,8 +3113,12 @@ void App::draw_scope_var_picker() {
     return s;
   }();
 
-  const float list_h = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 2.0f;
-  const ImVec2 list_size(-1.0f, list_h > 120.0f ? list_h : 120.0f);
+  // 列表高度跟随窗口：拖大弹窗时是"列表变长"，而不是在内容下面留一大片空白。
+  // 旧写法固定 300px，往右下角一拖就是半个窗口的空洞。
+  const float footer_h = ImGui::GetFrameHeightWithSpacing();
+  const float list_h =
+      std::max(160.0f, ImGui::GetContentRegionAvail().y - footer_h - ImGui::GetStyle().ItemSpacing.y);
+  const ImVec2 list_size(-1.0f, list_h);
   static ScopeVarTreeNode tree_root;
   if (impl_->scope_var_tree_dirty) {
     build_scope_var_tree(impl_->scope_symbols, tree_root);
@@ -1728,13 +3126,33 @@ void App::draw_scope_var_picker() {
   }
 
   if (impl_->scope_symbols.empty()) {
-    ImGui::BeginChild("scope_pick_list", list_size, true);
+    ImGui::BeginChild("scope_pick_list", list_size, ImGuiChildFlags_Borders);
     ImGui::TextDisabled("%s", tr("scope_symbols_empty"));
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, g_pal.text_muted);
+    ImGui::TextWrapped("%s", tr("scope_symbols_empty_help"));
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+    if (ImGui::Button(tr("scope_symbols_pick_elf"), ImVec2(160.0f, 0.0f))) {
+      std::filesystem::path picked;
+      std::string err;
+      if (pick_elf_file(picked, err, impl_->root, std::filesystem::path(elf_path_),
+                        tr("pick_elf_title")) == FilePickResult::Selected) {
+        snprintf(elf_path_, sizeof(elf_path_), "%s", picked.string().c_str());
+        sync_project_from_ui();
+        scope_symbols_tried_ = false;
+        load_scope_symbols_from_elf();
+      } else if (!err.empty()) {
+        log_event(err);
+      }
+    }
     ImGui::EndChild();
   } else {
+    // 列宽不做可拖：三列内容固定（名称/地址/大小），拖一下只会把某一列拉成
+    // 一大片空白，对选择变量没有任何帮助。
     const ImGuiTableFlags table_flags =
         ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
-        ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp;
+        ImGuiTableFlags_SizingStretchProp;
     if (ImGui::BeginTable("scope_sym_table", 3, table_flags, list_size)) {
       ImGui::TableSetupScrollFreeze(0, 1);
       ImGui::TableSetupColumn(tr("scope_col_name"), ImGuiTableColumnFlags_WidthStretch, 0.0f, 0);
@@ -1756,6 +3174,7 @@ void App::draw_scope_var_picker() {
   }
 
   if (ImGui::Button(tr("scope_reload_elf"), ImVec2(120.0f, 0))) {
+    scope_symbols_tried_ = false;
     load_scope_symbols_from_elf();
   }
   ImGui::SameLine();
@@ -1777,7 +3196,7 @@ void App::draw_scope_panel() {
       btn_h + style.ItemSpacing.y * 5.0f + btn_h * 3.5f + style.ItemSpacing.y;
   const float footer_min_h = std::max(left_footer_h, right_footer_h) + style.ItemSpacing.y;
   const float panel_h = ImGui::GetContentRegionAvail().y;
-  constexpr float kHSplitterH = 5.0f;
+  constexpr float kHSplitterH = 7.0f;
   constexpr float kMinPlotH = 80.0f;
 
   float plot_h = panel_h * scope_plot_split_;
@@ -1816,7 +3235,11 @@ void App::draw_scope_panel() {
     }
   }
 
-  ImGui::BeginChild("scope_plot_wrap", ImVec2(-1.0f, plot_h), ImGuiChildFlags_None);
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, g_pal.surface);
+  ImGui::BeginChild("scope_plot_wrap", ImVec2(-1.0f, plot_h), ImGuiChildFlags_None,
+                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
   ImGui::PushID("scope_plot_ctx");
   static ImVec2 scope_ctx_press_pos{};
   ImVec2 plot_size = ImGui::GetContentRegionAvail();
@@ -1832,7 +3255,11 @@ void App::draw_scope_panel() {
   if (scope_plot_crosshair_) {
     plot_flags |= ImPlotFlags_Crosshairs;
   }
-  if (ImPlot::BeginPlot("##scope", plot_size, plot_flags)) {
+  if (plot_ch_.empty()) {
+    // 没有任何通道时画一条 0..1 的空坐标轴只会让人以为"数据是 0"，
+    // 直接给一张说明卡：现在缺什么、下一步点哪里。
+    empty_hint(Icon::Wave, tr("scope_empty_title"), tr("scope_empty_sub"), nullptr);
+  } else if (ImPlot::BeginPlot("##scope", plot_size, plot_flags)) {
     const ImGuiIO& io = ImGui::GetIO();
     if (scope_auto_follow_ && !plot_x_.empty() && io.MouseWheel != 0.0f) {
       const float zoom = scope_axis_wheel_zoom(io.MouseWheel);
@@ -1846,7 +3273,8 @@ void App::draw_scope_panel() {
       }
     }
 
-    ImPlot::SetupAxes("sample", "value", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+    ImPlot::SetupAxes(tr("plot_sample"), tr("plot_value"), ImPlotAxisFlags_None,
+                      ImPlotAxisFlags_None);
 
     if (scope_auto_follow_ && !plot_x_.empty()) {
       if (scope_follow_x_) {
@@ -1904,21 +3332,38 @@ void App::draw_scope_panel() {
   }
   ImGui::PopID();
   ImGui::EndChild();
+  ImGui::PopStyleColor();
+  ImGui::PopStyleVar(2);
 
-  const ImVec4* sep_cols = style.Colors;
-  ImGui::PushStyleColor(ImGuiCol_Button, sep_cols[ImGuiCol_Separator]);
-  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, sep_cols[ImGuiCol_SeparatorHovered]);
-  ImGui::PushStyleColor(ImGuiCol_ButtonActive, sep_cols[ImGuiCol_SeparatorActive]);
-  ImGui::Button("##scope_hsplit", ImVec2(-1.0f, kHSplitterH));
-  if (ImGui::IsItemActive() && panel_h > footer_min_h + kMinPlotH + kHSplitterH) {
+  // 分隔条自己画线：原来是一个完全透明的按钮，用户看不到"这里能拖"，而且面板太矮
+  // 时拖不动也不给任何反馈（只会以为鼠标坏了）。
+  const bool split_enabled = panel_h > footer_min_h + kMinPlotH + kHSplitterH;
+  const ImVec2 split_pos = ImGui::GetCursorScreenPos();
+  const float split_w = ImGui::GetContentRegionAvail().x;
+  ImGui::InvisibleButton("##scope_hsplit", ImVec2(split_w, kHSplitterH));
+  const bool split_hovered = ImGui::IsItemHovered();
+  const bool split_active = ImGui::IsItemActive();
+  if (split_active && split_enabled) {
     plot_h += ImGui::GetIO().MouseDelta.y;
     plot_h = std::clamp(plot_h, kMinPlotH, panel_h - footer_min_h - kHSplitterH);
     scope_plot_split_ = plot_h / panel_h;
   }
-  if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
-    ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+  if (split_hovered || split_active) {
+    if (split_enabled) {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+    } else {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_NotAllowed);
+      ImGui::SetTooltip("%s", tr("splitter_need_height"));
+    }
   }
-  ImGui::PopStyleColor(3);
+  {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float line_y = split_pos.y + kHSplitterH * 0.5f;
+    const bool hot = split_hovered || split_active;
+    const ImU32 col = ImGui::GetColorU32(hot ? ImGuiCol_SeparatorActive : ImGuiCol_Separator);
+    dl->AddLine(ImVec2(split_pos.x + 2.0f, line_y), ImVec2(split_pos.x + split_w - 2.0f, line_y),
+                col, hot ? std::max(2.0f, kHSplitterH * 0.5f) : 1.0f);
+  }
 
   const float footer_h = std::max(1.0f, panel_h - plot_h - kHSplitterH);
   ImGui::BeginChild("scope_footer", ImVec2(-1.0f, footer_h), ImGuiChildFlags_None);
@@ -1947,26 +3392,58 @@ void App::draw_scope_panel() {
       scope_limits_applied_ = false;
     }
   }
-  ImGui::SameLine();
-  if (ImGui::Button(tr("scope_pick_vars"), ImVec2(0, btn_h))) {
-    open_scope_var_picker_ = true;
-  }
-  ImGui::SameLine();
-  if (ImGui::Button(tr("scope_reset_view"), ImVec2(0, btn_h))) {
-    scope_auto_follow_ = true;
-    reset_scope_plot_view();
-  }
-  ImGui::SameLine();
-  if (ImGui::Button(tr("export_csv"), ImVec2(0, btn_h))) {
-    export_scope_csv();
+  // 三个工具按钮统一宽度、统一风格（图标 + 文字），英文长标签也不会把表格挤走。
+  {
+    const ImGuiStyle& fstyle = ImGui::GetStyle();
+    const char* labels[3] = {tr("scope_pick_vars"), tr("scope_reset_view"), tr("export_csv")};
+    const Icon icons[3] = {Icon::Search, Icon::Refresh, Icon::Download};
+    float widest = 0.0f;
+    for (const char* label : labels) {
+      widest = std::max(widest, ImGui::CalcTextSize(label).x);
+    }
+    const float icon_w = ImGui::GetFontSize() * 0.95f + 7.0f;
+    const float btn_w = widest + icon_w + fstyle.FramePadding.x * 2.0f + 10.0f;
+    bool row_has_button = false;
+    auto flow_button = [&](int idx) -> bool {
+      if (row_has_button && ImGui::GetContentRegionAvail().x >= btn_w + fstyle.ItemSpacing.x) {
+        ImGui::SameLine();
+      }
+      const bool pressed = secondary_button(labels[idx], ImVec2(btn_w, btn_h), icons[idx]);
+      row_has_button = true;
+      return pressed;
+    };
+    if (flow_button(0)) {
+      if (elf_path_[0] == '\0') {
+        log_event(tr("scope_need_elf"));
+      }
+      open_scope_var_picker_ = true;
+    }
+    if (flow_button(1)) {
+      scope_auto_follow_ = true;
+      reset_scope_plot_view();
+    }
+    if (flow_button(2)) {
+      export_scope_csv();
+    }
   }
 
-  ImGui::TextWrapped("ok=%llu drop=%llu ring=%zu",
-                     static_cast<unsigned long long>(impl_->hss.frames_ok()),
-                     static_cast<unsigned long long>(impl_->hss.frames_drop()),
-                     impl_->ring.count());
-  if (!impl_->hss.last_error().empty()) {
-    ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", impl_->hss.last_error().c_str());
+  // 采样统计：用彩色小圆点代替 "ok=.. drop=.. ring=.." 的裸文本。
+  {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "ok %llu",
+                  static_cast<unsigned long long>(impl_->hss.frames_ok()));
+    status_pill(buf, g_pal.success);
+    ImGui::SameLine();
+    std::snprintf(buf, sizeof(buf), "drop %llu",
+                  static_cast<unsigned long long>(impl_->hss.frames_drop()));
+    status_pill(buf, impl_->hss.frames_drop() > 0 ? g_pal.warn : g_pal.text_muted);
+    ImGui::SameLine();
+    std::snprintf(buf, sizeof(buf), "ring %zu", impl_->ring.count());
+    status_pill(buf, g_pal.text_muted);
+  }
+  const std::string hss_err = impl_->hss.last_error();
+  if (!hss_err.empty()) {
+    ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", hss_err.c_str());
   }
   if (impl_->hss.values_look_stale()) {
     ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f), "%s", tr("scope_stale_warn"));
@@ -1974,19 +3451,28 @@ void App::draw_scope_panel() {
   ImGui::EndChild();
 
   ImGui::SameLine(0.0f, 0.0f);
-  ImGui::PushStyleColor(ImGuiCol_Button, sep_cols[ImGuiCol_Separator]);
-  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, sep_cols[ImGuiCol_SeparatorHovered]);
-  ImGui::PushStyleColor(ImGuiCol_ButtonActive, sep_cols[ImGuiCol_SeparatorActive]);
-  ImGui::Button("##scope_footer_split", ImVec2(kSplitterW, footer_inner_h));
-  if (ImGui::IsItemActive() && footer_w > kMinLeft + kMinRight + kSplitterW) {
-    left_w += ImGui::GetIO().MouseDelta.x;
-    left_w = std::clamp(left_w, kMinLeft, footer_w - kMinRight - kSplitterW);
-    scope_footer_split_ = left_w / footer_w;
+  {
+    // 竖直分隔条也自己画线（和上面的水平分隔条一致）：透明按钮用户看不到"这里能拖"。
+    const ImVec2 vsplit_pos = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##scope_footer_split", ImVec2(kSplitterW, footer_inner_h));
+    const bool vsplit_hovered = ImGui::IsItemHovered();
+    const bool vsplit_active = ImGui::IsItemActive();
+    if (vsplit_active && footer_w > kMinLeft + kMinRight + kSplitterW) {
+      left_w += ImGui::GetIO().MouseDelta.x;
+      left_w = std::clamp(left_w, kMinLeft, footer_w - kMinRight - kSplitterW);
+      scope_footer_split_ = left_w / footer_w;
+    }
+    if (vsplit_hovered || vsplit_active) {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float line_x = vsplit_pos.x + kSplitterW * 0.5f;
+    const bool hot = vsplit_hovered || vsplit_active;
+    const ImU32 col = ImGui::GetColorU32(hot ? ImGuiCol_SeparatorActive : ImGuiCol_Separator);
+    dl->AddLine(ImVec2(line_x, vsplit_pos.y + 4.0f),
+                ImVec2(line_x, vsplit_pos.y + footer_inner_h - 4.0f), col,
+                hot ? 2.0f : 1.0f);
   }
-  if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
-    ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-  }
-  ImGui::PopStyleColor(3);
 
   ImGui::SameLine(0.0f, 0.0f);
   const float right_w = std::max(1.0f, footer_w - left_w - kSplitterW);
@@ -1994,10 +3480,12 @@ void App::draw_scope_panel() {
   ImGui::TextDisabled("%s (%zu)", tr("scope_active_traces"), ch_count);
   const ImVec2 right_avail = ImGui::GetContentRegionAvail();
   const float ch_table_outer_h = std::max(row_h * 2.0f, right_avail.y);
+  // 不加 Resizable：与「选择变量」表格一致 —— 拖动列边界只会把内容挤到一边、
+  // 留出一大片空白，而这个表的四列宽度本来就由内容决定，没有手动调的需求。
   const ImGuiTableFlags ch_table_flags =
-      ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
-      ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp |
-      ImGuiTableFlags_HighlightHoveredColumn;
+      ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+      ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_HighlightHoveredColumn |
+      ImGuiTableFlags_PadOuterX;
 
   int remove_at = -1;
   if (ImGui::BeginTable("scope_ch_live", 4, ch_table_flags,
@@ -2009,8 +3497,9 @@ void App::draw_scope_panel() {
     ImGui::TableSetupColumn("##act", ImGuiTableColumnFlags_WidthFixed, 56.0f, 3);
     ImGui::TableHeadersRow();
 
-    const bool have_live =
-        impl_->hss.last_value_count() > 0 && impl_->hss.frames_ok() > 0;
+    // 每帧只拷一次实时值，避免表格逐行取快照（每次都加锁 + 拷贝）。
+    const std::vector<float> live_vals = impl_->hss.last_values();
+    const bool have_live = !live_vals.empty() && impl_->hss.frames_ok() > 0;
     std::size_t vi = 0;
     for (int i = 0; i < static_cast<int>(impl_->scope_channels.size()); ++i) {
       auto& ch = impl_->scope_channels[static_cast<std::size_t>(i)];
@@ -2030,8 +3519,8 @@ void App::draw_scope_panel() {
         ImGui::PopTextWrapPos();
       }
       ImGui::TableNextColumn();
-      if (ch.enabled && have_live && vi < impl_->hss.last_value_count()) {
-        ImGui::Text("%.6g", static_cast<double>(impl_->hss.last_values()[vi]));
+      if (ch.enabled && have_live && vi < live_vals.size()) {
+        ImGui::Text("%.6g", static_cast<double>(live_vals[vi]));
         ++vi;
       } else {
         ImGui::TextDisabled("\xe2\x80\x94");  // em dash
@@ -2063,20 +3552,29 @@ void App::draw_scope_panel() {
 }
 
 void App::draw_dock_panels() {
-  if (begin_panel("panel_connection", "panel_conn", &show_connection_)) {
-    draw_connection_panel();
-    ImGui::End();
-  }
-  if (begin_panel("tab_flash", "panel_flash", &show_flash_)) {
-    draw_flash_panel();
-    ImGui::End();
-  }
-  if (begin_panel("tab_rtt", "panel_rtt", &show_rtt_)) {
-    draw_rtt_panel();
-    ImGui::End();
-  }
-  if (begin_panel("tab_scope", "panel_scope", &show_scope_)) {
-    draw_scope_panel();
+  // ImGui 要求 Begin/End 严格配对：Begin 返回 false（面板被折叠/剔除）时仍然必须 End。
+  // 旧写法在 begin_panel 内部提前 return，得到 false 就跳过 End，一折叠面板就报
+  // "Missing End()"。
+  struct Panel {
+    const char* title_key;
+    const char* dock_id;
+    bool* open;
+    void (App::*draw)();
+  };
+  const Panel panels[] = {
+      {"panel_connection", "panel_conn", &show_connection_, &App::draw_connection_panel},
+      {"tab_flash", "panel_flash", &show_flash_, &App::draw_flash_panel},
+      {"tab_rtt", "panel_rtt", &show_rtt_, &App::draw_rtt_panel},
+      {"tab_scope", "panel_scope", &show_scope_, &App::draw_scope_panel},
+  };
+  for (const Panel& p : panels) {
+    if (p.open != nullptr && !*p.open) {
+      continue;  // 用户点了关闭：本帧不 Begin，也就不需要 End。
+    }
+    const bool visible = begin_panel(p.title_key, p.dock_id, p.open);
+    if (visible) {
+      (this->*p.draw)();
+    }
     ImGui::End();
   }
 }
@@ -2112,6 +3610,7 @@ void App::frame() {
 
   ImGui::End();
 
+  draw_empty_dock_hints(dockspace_id);
   draw_dock_panels();
   draw_scope_var_picker();
 

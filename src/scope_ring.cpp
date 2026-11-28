@@ -5,11 +5,12 @@
 namespace md {
 
 void ScopeRing::set_channel_count(std::size_t n) {
-  channel_count_ = std::min(n, kMaxScopeChannels);
+  channel_count_.store(std::min(n, kMaxScopeChannels), std::memory_order_release);
 }
 
 void ScopeRing::push(const float* values, std::size_t n) {
-  const std::size_t ch_n = std::min(n, channel_count_);
+  const std::size_t ch_n =
+      std::min(n, channel_count_.load(std::memory_order_acquire));
   if (ch_n == 0 || values == nullptr) {
     return;
   }
@@ -27,9 +28,11 @@ void ScopeRing::push(const float* values, std::size_t n) {
 
 void ScopeRing::snapshot(std::vector<std::vector<float>>& out,
                          std::size_t max_points) const {
-  const std::size_t ch_n = channel_count_;
-  out.resize(ch_n);
+  // count_ 只读一次：旧实现里两次独立 load 会得到不一致的窗口，导致画面抖动。
   const std::size_t cap = std::min(count_.load(std::memory_order_acquire), kScopeCapacity);
+  const std::size_t ch_n =
+      std::min(channel_count_.load(std::memory_order_acquire), kMaxScopeChannels);
+  out.resize(ch_n);
   const std::size_t n = std::min(cap, max_points);
   const std::size_t head = head_.load(std::memory_order_acquire);
   const std::size_t start = (head + kScopeCapacity - n) % kScopeCapacity;

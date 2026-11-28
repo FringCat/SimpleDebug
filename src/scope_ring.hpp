@@ -15,7 +15,9 @@ inline constexpr std::size_t kScopeCapacity = 16384;
 class ScopeRing {
 public:
   void set_channel_count(std::size_t n);
-  std::size_t channel_count() const { return channel_count_; }
+  std::size_t channel_count() const {
+    return channel_count_.load(std::memory_order_acquire);
+  }
 
   void push(const float* values, std::size_t n);
 
@@ -25,7 +27,7 @@ public:
   std::size_t count() const { return count_.load(std::memory_order_acquire); }
 
 private:
-  std::size_t channel_count_ = 0;
+  std::atomic<std::size_t> channel_count_{0};
   std::array<std::array<float, kScopeCapacity>, kMaxScopeChannels> data_{};
   std::atomic<std::size_t> head_{0};
   std::atomic<std::size_t> count_{0};

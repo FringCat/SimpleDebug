@@ -46,8 +46,11 @@ std::filesystem::path resolve_project_path(const std::filesystem::path& repo_roo
 void project_set_defaults(Project& p, const std::filesystem::path& repo_root) {
   p.device = "STM32G474CE";
   p.speed_khz = 4000;
-  p.hex = repo_root / "build/Release/x1.hex";
-  p.elf = repo_root / "build/Release/x1.elf";
+  // hex/elf 故意留空：由 App::init 在 <repo>/build 里自动找最新的固件预填，
+  // 找不到就让用户"浏览"。以前这里写死 build/Release/x1.elf，等于把一个
+  // 必然不存在的路径塞进输入框，用户以为已经选好了。
+  p.hex.clear();
+  p.elf.clear();
   p.script = repo_root / "debug/flash.jlink";
   p.flash_erase = true;
   p.flash_verify = true;
@@ -76,7 +79,12 @@ bool load_project(const std::filesystem::path& path, Project& out, std::string& 
     if (key == "device") {
       p.device = val;
     } else if (key == "speed_khz") {
-      p.speed_khz = std::stoi(val);
+      // 工程文件可能被手改坏，stoi 会抛 invalid_argument/out_of_range —— 不能让它带走整个进程。
+      try {
+        p.speed_khz = std::stoi(val);
+      } catch (const std::exception&) {
+        // 保持原值，忽略这一行。
+      }
     } else if (key == "hex") {
       p.hex = val;
     } else if (key == "elf") {

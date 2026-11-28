@@ -1,4 +1,5 @@
 #include "flash_script.hpp"
+#include "platform.hpp"
 
 #include "project.hpp"
 
@@ -31,11 +32,15 @@ std::filesystem::path rel_to_repo(const std::filesystem::path& repo_root,
 
 bool write_flash_script(const Project& proj, const std::filesystem::path& repo_root,
                         const std::filesystem::path& out_script, std::string& err) {
+  if (proj.hex.empty()) {
+    err = "还没有选择固件文件：请在上面的「固件 HEX」一行点「浏览」选择 .hex/.bin/.elf";
+    return false;
+  }
   const auto hex_abs = resolve_project_path(repo_root, proj.hex);
   if (!std::filesystem::exists(hex_abs)) {
-    err = "hex not found: " + hex_abs.string();
+    err = "固件文件不存在: " + display_path(hex_abs);
     if (proj.hex != hex_abs) {
-      err += " (from project path: " + proj.hex.string() + ")";
+      err += "（工程里记的是 " + display_path(proj.hex) + "）";
     }
     return false;
   }
@@ -43,7 +48,7 @@ bool write_flash_script(const Project& proj, const std::filesystem::path& repo_r
   const auto hex_rel = rel_to_repo(repo_root, hex_abs);
   std::ofstream out(out_script);
   if (!out) {
-    err = "cannot write script: " + out_script.string();
+    err = "无法写入烧录脚本: " + display_path(out_script);
     return false;
   }
 
