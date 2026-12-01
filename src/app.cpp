@@ -3742,11 +3742,22 @@ void App::draw_scope_panel() {
       const float zoom = scope_axis_wheel_zoom(io.MouseWheel);
       const std::size_t n = plot_x_.size();
       const float x_span_cap = static_cast<float>(std::max<std::size_t>(n, 1));
-      if (scope_axis_hover_x_prev_) {
-        scope_follow_x_span_ =
-            std::clamp(scope_follow_x_span_ * zoom, kScopeFollowXSpanMin, x_span_cap);
-      } else if (scope_axis_hover_y_prev_) {
-        scope_follow_y_scale_ = std::clamp(scope_follow_y_scale_ * zoom, 0.05f, 20.0f);
+      // 鼠标在绘图区/轴上滚轮都算：默认 X+Y 一起缩放，Shift 只缩 X，Ctrl 只缩 Y。
+      const bool plot_hover = ImPlot::IsPlotHovered() || scope_axis_hover_x_prev_ ||
+                              scope_axis_hover_y_prev_;
+      if (plot_hover) {
+        const bool only_y = io.KeyCtrl && !io.KeyShift;
+        const bool only_x = io.KeyShift && !io.KeyCtrl;
+        if (!only_y) {
+          scope_follow_x_span_ =
+              std::clamp(scope_follow_x_span_ * zoom, kScopeFollowXSpanMin, x_span_cap);
+          scope_follow_x_ = true;
+        }
+        if (!only_x) {
+          scope_follow_y_scale_ = std::clamp(scope_follow_y_scale_ * zoom, 0.05f, 20.0f);
+          scope_follow_y_ = true;
+        }
+        scope_limits_applied_ = false;
       }
     }
 
