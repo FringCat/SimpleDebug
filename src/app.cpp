@@ -1599,6 +1599,10 @@ void App::poll_backend() {
       target_id_valid_ = false;
       if (ok) {
         log_event(tr("flash_reconnect_hint"));
+        // JLink.exe 把探针抢走之后，我们持有的会话已经失效。之前只给一句提示，
+        // 用户还得自己再点一次连接；这里直接重新连上（烧完就能接着看 RTT/波形）。
+        impl_->jlink.close();
+        begin_connect();
       }
     }
   }
