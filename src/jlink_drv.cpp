@@ -193,24 +193,36 @@ bool JLinkDrv::connect_swd(const char* device, int speed_khz, std::string& err) 
     return false;
   }
 
+  // 顺序对齐 J-Link Commander 的 `si / speed / device / connect`：
+  // 先用 API 设速度，再设器件，最后用 API 连接（命令行里的 connect 就是走 API）。
+  // 之前是 device → Speed → ExecCommand("connect")，在 STM32H750XB 上会触发
+  // 设备初始化脚本报 "File function InitStep() returned with error code -1"。
   std::string ignored;
+  if (speed_khz > 0) {
+    if (fn_set_speed_ != nullptr) {
+      fn_set_speed_(speed_khz);
+    } else {
+      std::ostringstream os;
+      os << "Speed " << speed_khz;
+      exec_locked(os.str().c_str(), ignored);
+    }
+  }
   if (device != nullptr && device[0] != '\0') {
     std::ostringstream os;
     os << "Device = " << device;
     exec_locked(os.str().c_str(), ignored);
   }
-  if (speed_khz > 0) {
-    std::ostringstream os;
-    os << "Speed " << speed_khz;
-    exec_locked(os.str().c_str(), ignored);
-  }
 
   std::string connect_err;
-  bool connected = exec_locked("connect", connect_err);
-  if (!connected && fn_connect_ != nullptr) {
-    if (fn_set_speed_ != nullptr) fn_set_speed_(speed_khz);
+  bool connected = false;
+  if (fn_connect_ != nullptr) {
     connected = (fn_connect_() >= 0);
-    if (connected) connect_err.clear();
+    if (!connected) {
+      connect_err = "JLINKARM_Connect failed (see SEGGER dialog)";
+    }
+  }
+  if (!connected) {
+    connected = exec_locked("connect", connect_err);
   }
   if (!connected) {
     err = connect_err.empty() ? "target connect failed" : connect_err;
