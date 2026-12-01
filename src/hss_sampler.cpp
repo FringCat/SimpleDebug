@@ -53,24 +53,60 @@ bool HssReader::read_channels(float* out, std::size_t n, std::size_t& ok_count) 
   std::string err;
 
   // 单个通道读失败不再让整帧作废：保留上一帧该通道的值继续跑。
-  // 否则固件里一个被优化掉的符号就能让整个示波器永久停摆。
+  //
+  // 采样点想密，就得少花时间在 USB 往返上：J-Link 一次 ReadMem 1~2ms，
+  // 逐通道读时 N 个变量就是 N 次事务（10 个通道 → 采样周期 10ms+）。
+  // 这里先把地址排序，再把挨得近的变量（间隔 ≤64 字节、整块 ≤256 字节）
+  // 合成一次读，常见的一组全局量（结构体相邻成员、同一批标定值）只花一次事务。
+  struct Item {
+    std::size_t idx;
+    std::uint32_t addr;
+    std::uint32_t size;
+  };
+  Item items[kMaxScopeChannels];
+  std::size_t n_items = 0;
   for (std::size_t i = 0; i < count; ++i) {
     const ScopeChannelDef& ch = *active[i];
     if (ch.size == 0 || ch.size > sizeof(buf)) {
       if (first_err.empty()) first_err = ch.name + " has an unsupported sample size";
       continue;
     }
-    if (!jlink_.read_mem_bytes(ch.address, buf, static_cast<int>(ch.size), err)) {
-      if (first_err.empty()) first_err = ch.name + " @" + addr_text(ch.address) + ": " + err;
-      continue;
+    items[n_items].idx = i;
+    items[n_items].addr = ch.address;
+    items[n_items].size = static_cast<std::uint32_t>(ch.size);
+    ++n_items;
+  }
+  std::sort(items, items + n_items,
+            [](const Item& a, const Item& b) { return a.addr < b.addr; });
+
+  std::uint8_t block[256] = {};
+  for (std::size_t k = 0; k < n_items;) {
+    const std::uint32_t base = items[k].addr;
+    std::uint32_t end = items[k].addr + items[k].size;
+    std::size_t j = k + 1;
+    while (j < n_items && items[j].addr <= end + 64 &&
+           items[j].addr + items[j].size - base <= sizeof(block)) {
+      end = std::max(end, items[j].addr + items[j].size);
+      ++j;
     }
-    const float value = decode_scope_sample(buf, ch.size, ch.type);
-    if (!std::isfinite(value)) {
-      if (first_err.empty()) first_err = ch.name + " decoded to a non-finite value";
-      continue;
+    const std::uint32_t len = end - base;
+    if (jlink_.read_mem_bytes(base, block, static_cast<int>(len), err)) {
+      for (std::size_t m = k; m < j; ++m) {
+        const std::uint8_t* p = block + (items[m].addr - base);
+        const ScopeChannelDef& ch = *active[items[m].idx];
+        const float value =
+            decode_scope_sample(p, static_cast<std::uint8_t>(items[m].size), ch.type);
+        if (!std::isfinite(value)) {
+          if (first_err.empty()) first_err = ch.name + " decoded to a non-finite value";
+          continue;
+        }
+        out[items[m].idx] = value;
+        ++ok_count;
+      }
+    } else if (first_err.empty()) {
+      first_err = std::string("block @") + addr_text(base) + ": " + err;
     }
-    out[i] = value;
-    ++ok_count;
+    k = j;
   }
 
   if (ok_count > 0) {

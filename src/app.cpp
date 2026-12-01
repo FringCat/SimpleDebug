@@ -527,7 +527,7 @@ public:
     using clock = std::chrono::steady_clock;
     auto last_rtt = clock::now();
     // ReadMem 高频会 halt CPU，干扰 FOC 中断更新变量；降低频率并用 ReadMemHW
-    const auto period = std::chrono::microseconds(2000);
+    const auto period = std::chrono::microseconds(1000);
     while (!monitor_stop.load()) {
       const auto t0 = clock::now();
       hss.poll();
