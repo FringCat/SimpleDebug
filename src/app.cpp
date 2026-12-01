@@ -524,8 +524,8 @@ public:
       jlink.ensure_running(err);
     }
     char buf[512];
-    unsigned rtt_tick = 0;
     using clock = std::chrono::steady_clock;
+    auto last_rtt = clock::now();
     // ReadMem 高频会 halt CPU，干扰 FOC 中断更新变量；降低频率并用 ReadMemHW
     const auto period = std::chrono::microseconds(2000);
     while (!monitor_stop.load()) {
@@ -538,7 +538,14 @@ public:
       // 事务（读 WrOff/RdOff、两次缓冲搬运、回写 RdOff），3 个通道就能把
       // 一轮循环拖到 10ms 以上，采样间隔抖成锯齿 —— 波形"变形"就是这么来的。
       // 文本人眼看不过来，20ms 刷一次足够，中间把带宽让给 HSS 采样。
-      const int mask = (rtt_tick++ % 10 == 0) ? rtt_chan_mask.load(std::memory_order_relaxed) : 0;
+      // 用时间节流而不是"每 N 拍"：通道一多，一轮采样就可能超过 2ms，
+      // 按拍计数会让 RTT 刷新率跟着掉（表现就是波形越多、RTT 越卡）。
+      const auto now_rtt = clock::now();
+      int mask = 0;
+      if (now_rtt - last_rtt >= std::chrono::milliseconds(20)) {
+        mask = rtt_chan_mask.load(std::memory_order_relaxed);
+        last_rtt = now_rtt;
+      }
       if (mask != 0) {
         std::lock_guard<std::mutex> lock(rtt_mu);
         for (int ch = 0; ch < 8; ++ch) {
