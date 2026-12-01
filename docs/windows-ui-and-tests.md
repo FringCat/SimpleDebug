@@ -328,3 +328,23 @@ RTT 三通道（Terminal / Telemetry / Log）。已烧进内部 Flash 并用 J-L
 | 6 | 烧录面板 → 开始烧录（HEX = `bench.hex`） | 日志出现 J-Link 回显（`Downloading`/`Verifying`），状态回空闲，提示烧录成功 |
 | 7 | 终端面板 | 自动起 cmd，`ver`/`dir` 正常；重启按钮能换 shell |
 | 8 | UI：拖标签成浮动、拖回、隐藏全部面板看「空区域」提示、重置布局 | 无空洞、无裁切、无 ImGui 断言 |
+### 10.5 验证进度（截至 2026-12-01 21:36）
+
+| 项 | 结果 | 证据 |
+| --- | --- | --- |
+| 干净重建 | ✅ | 删 `build/` 重配重编：0 error / 0 warning，exe 1,321,472 B |
+| 启动冒烟 | ✅ | `running=True responding=True title='SimpleDebug'` |
+| 连接握手 | ✅ | 真机：J-Link V9 + Cortex-M7，VTref 3.288 V |
+| 芯片 ID | ✅ | 修 DBGMCU 基址后显示 `0x00000450` |
+| 连接超时 | ✅ | 日志 `连接超时：探针被其它程序占用…` |
+| 迟到成功恢复 | ✅ | 驱动迟到打开后徽章/状态一致 |
+| 演示模式（假数据源） | ✅ | `发现 2 个 RTT 通道` + `[ch0]/[ch1]` 数据 |
+| RTT 三通道（真机） | ⬜ 待目标在线 | 探针 `Failed to initialize DAP`（目标未应答） |
+| 波形采样（真机） | ⬜ 待目标在线 | 依赖连接 + `g_sine` 等符号 |
+| SimpleDebug 烧录 | ⬜ 待目标在线 | — |
+| 终端 | ✅（无硬件可测） | `ver` 输出 `Microsoft Windows [Version 10.0.26200.9974]` |
+| UI 拖拽/隐藏/重置 | ✅ | 空区域提示、浮动窗口夹取、分隔条高亮均实测 |
+| `InitStep()` 是否已修 | ⬜ 待目标在线 | 已改为 Commander 同序连接，待复测 |
+
+> 目标未应答（`Failed to initialize DAP`）时按 §10.4 第 1 项先排查供电与 SWD；
+> 探针能握手但目标不响应，SimpleDebug 侧会在连接失败信息里直接给出排查顺序。
