@@ -166,7 +166,7 @@ const std::unordered_map<std::string, const char*> kZh = {
     // —— 空状态 / 图表轴 ——
     {"log_empty_title", "还没有操作记录"},
     {"log_empty_sub", "连接、烧录、读写都会记在这里"},
-    {"rtt_empty_title", "还没有 RTT 输出"},
+    {"rtt_empty_title", "还没有 RTT 输出"}, {"rtt_bind_rc", "RTT 终端绑定返回码："},
     {"rtt_empty_sub", "连接目标后，板子里的打印会实时出现在这里"},
     {"scope_empty_title", "还没有选择变量"},
     {"scope_empty_sub", "点下面的「选择变量」，从 ELF 里挑要画波的全局变量"},
@@ -335,7 +335,7 @@ const std::unordered_map<std::string, const char*> kEn = {
     {"pick_elf_title", "Choose ELF file (with debug info)"},
     {"log_empty_title", "No activity yet"},
     {"log_empty_sub", "Connect, flash and transfers are logged here"},
-    {"rtt_empty_title", "No RTT output yet"},
+    {"rtt_empty_title", "No RTT output yet"}, {"rtt_bind_rc", "RTT terminal bind rc:"},
     {"rtt_empty_sub", "Connect the target and in-firmware prints show up here"},
     {"scope_empty_title", "No variables selected"},
     {"scope_empty_sub", "Click “Select variables” and pick globals from the ELF"},

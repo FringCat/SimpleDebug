@@ -1905,6 +1905,13 @@ void App::scan_rtt_channels() {
     std::snprintf(buf, sizeof(buf), tr("rtt_channels_found"),
                   static_cast<int>(rtt_channels_.size()));
     log_event(buf);
+    // 诊断：START 的返回码 < 0 说明终端没能绑到控制块上，界面上会一直是空的。
+    {
+      char diag[96];
+      std::snprintf(diag, sizeof(diag), "%s %d", tr("rtt_bind_rc"),
+                    impl_->jlink.rtt_start_rc());
+      log_event(diag);
+    }
   } else {
     rtt_channels_.clear();
     rtt_chan_on_.fill(false);

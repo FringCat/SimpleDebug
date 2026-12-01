@@ -43,6 +43,8 @@ class JLinkDrv {
   bool is_open() const;
   // 实际加载到的库路径，出错时用来告诉用户"你到底加载了哪个 DLL"。
   std::string library_path() const;
+  // RTT 终端重新绑定的结果（诊断用）：start_rc < 0 表示 START 失败。
+  int rtt_start_rc() const { return rtt_start_rc_; }
 
   bool open(std::string& err);
   void close();
@@ -82,6 +84,7 @@ class JLinkDrv {
       {0x24000000u, 0x24080000u},
       {0x30000000u, 0x30020000u},
   };
+  int rtt_start_rc_ = -1;
   std::uint32_t rtt_scan_begin_ = 0x20000000u;
   std::uint32_t rtt_scan_end_ = 0x20040000u;
 

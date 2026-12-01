@@ -492,17 +492,24 @@ bool JLinkDrv::rtt_scan_channels(std::vector<RttChannel>& out, std::string& err)
   // 2) 读出控制块头部 + 两组缓冲区描述符。
   std::uint8_t cb[24 + 2 * kRttMaxChannels * kRttBufDescSize];
   const int head_len = 24;
-  // J-Link RTT terminal auto-detects the control block in its own ranges; the
-  // H7 AXI SRAM (0x24000000) is not one of them, which is why channels were
-  // found but no data ever arrived. Bind the terminal to the found address.
+  // J-Link 的 RTT 终端只在自己那一段固定范围里找控制块，H7 的 AXI SRAM
+  // (0x24000000) 不在其中 —— 之前「通道找到了却没有数据」就是这个原因。
+  // START 命令可以带配置结构（Offset = 控制块地址，Size = 搜索窗口），
+  // 这是把终端重新绑定到任意地址的正规做法；失败再退回 SetRTTAddr。
   if (fn_rtt_ctl_ != nullptr) {
     fn_rtt_ctl_(1, nullptr);
-    if (fn_exec_ != nullptr) {
+    struct RttRegion {
+      std::uint32_t offset;
+      std::uint32_t size;
+    } region{found, 0x1000u};
+    int rc = fn_rtt_ctl_(0, &region);
+    if (rc < 0 && fn_exec_ != nullptr) {
       char cmd[64];
       std::snprintf(cmd, sizeof(cmd), "SetRTTAddr 0x%08X", found);
       fn_exec_(cmd, nullptr, 0);
+      rc = fn_rtt_ctl_(0, nullptr);
     }
-    fn_rtt_ctl_(0, nullptr);
+    rtt_start_rc_ = rc;
   }
 
   if (!read_mem_bytes(found, cb, head_len, err)) {
