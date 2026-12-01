@@ -91,9 +91,9 @@ bool JLinkDrv::load(std::string& err) {
   fn_read_mem_hw_ = reinterpret_cast<FnReadMemHW>(lib_.symbol("JLINKARM_ReadMemHW"));
   fn_read_mem_ex_ = reinterpret_cast<FnReadMemEx>(lib_.symbol("JLINKARM_ReadMemEx"));
   fn_read_mem_u32_ = reinterpret_cast<FnReadMemU32>(lib_.symbol("JLINKARM_ReadMemU32"));
-  fn_rtt_ctl_ = reinterpret_cast<FnRttControl>(lib_.symbol("JLINKARM_RTTERMINAL_Control"));
-  fn_rtt_read_ = reinterpret_cast<FnRttRead>(lib_.symbol("JLINKARM_RTTERMINAL_Read"));
-  fn_rtt_write_ = reinterpret_cast<FnRttWrite>(lib_.symbol("JLINKARM_RTTERMINAL_Write"));
+  fn_rtt_ctl_ = reinterpret_cast<FnRttControl>(lib_.symbol("JLINKARM_RTTERMINAL_Control") != nullptr ? lib_.symbol("JLINKARM_RTTERMINAL_Control") : lib_.symbol("JLINK_RTTERMINAL_Control"));
+  fn_rtt_read_ = reinterpret_cast<FnRttRead>(lib_.symbol("JLINKARM_RTTERMINAL_Read") != nullptr ? lib_.symbol("JLINKARM_RTTERMINAL_Read") : lib_.symbol("JLINK_RTTERMINAL_Read"));
+  fn_rtt_write_ = reinterpret_cast<FnRttWrite>(lib_.symbol("JLINKARM_RTTERMINAL_Write") != nullptr ? lib_.symbol("JLINKARM_RTTERMINAL_Write") : lib_.symbol("JLINK_RTTERMINAL_Write"));
 
   loaded_.store(true);
   err.clear();
