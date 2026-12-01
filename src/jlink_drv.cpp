@@ -492,6 +492,19 @@ bool JLinkDrv::rtt_scan_channels(std::vector<RttChannel>& out, std::string& err)
   // 2) 读出控制块头部 + 两组缓冲区描述符。
   std::uint8_t cb[24 + 2 * kRttMaxChannels * kRttBufDescSize];
   const int head_len = 24;
+  // J-Link RTT terminal auto-detects the control block in its own ranges; the
+  // H7 AXI SRAM (0x24000000) is not one of them, which is why channels were
+  // found but no data ever arrived. Bind the terminal to the found address.
+  if (fn_rtt_ctl_ != nullptr) {
+    fn_rtt_ctl_(1, nullptr);
+    if (fn_exec_ != nullptr) {
+      char cmd[64];
+      std::snprintf(cmd, sizeof(cmd), "SetRTTAddr 0x%08X", found);
+      fn_exec_(cmd, nullptr, 0);
+    }
+    fn_rtt_ctl_(0, nullptr);
+  }
+
   if (!read_mem_bytes(found, cb, head_len, err)) {
     err = "读 RTT 控制块失败 @" + hex32(found);
     return false;
