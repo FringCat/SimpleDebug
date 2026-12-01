@@ -3799,6 +3799,28 @@ void App::draw_scope_panel() {
     scope_axis_hover_x_prev_ = ImPlot::IsAxisHovered(ImAxis_X1);
     scope_axis_hover_y_prev_ = ImPlot::IsAxisHovered(ImAxis_Y1);
     const bool plot_hovered_now = ImPlot::IsPlotHovered();
+    // 关闭自动跟随后，ImPlot 自己只做等比缩放（X+Y）；Shift/Ctrl 的单轴缩放
+    // 要在这里接管：把"不该动"的那一轴按同样的倍率还原回去。
+    if (!scope_auto_follow_ && io.MouseWheel != 0.0f &&
+        (plot_hovered_now || scope_axis_hover_x_prev_ || scope_axis_hover_y_prev_)) {
+      const bool only_y_mod = io.KeyCtrl && !io.KeyShift;
+      const bool only_x_mod = io.KeyShift && !io.KeyCtrl;
+      if (only_x_mod || only_y_mod) {
+        const float z = scope_axis_wheel_zoom(io.MouseWheel);
+        if (z > 0.0f) {
+          const ImPlotRect lim = ImPlot::GetPlotLimits(ImAxis_X1, ImAxis_Y1);
+          if (only_x_mod) {
+            const double c = (lim.Y.Min + lim.Y.Max) * 0.5;
+            const double h = (lim.Y.Max - lim.Y.Min) * 0.5 / z;
+            ImPlot::SetupAxisLimits(ImAxis_Y1, c - h, c + h, ImGuiCond_Always);
+          } else {
+            const double c = (lim.X.Min + lim.X.Max) * 0.5;
+            const double h = (lim.X.Max - lim.X.Min) * 0.5 / z;
+            ImPlot::SetupAxisLimits(ImAxis_X1, c - h, c + h, ImGuiCond_Always);
+          }
+        }
+      }
+    }
     const bool plot_ctx_target =
         plot_hovered_now || scope_axis_hover_x_prev_ || scope_axis_hover_y_prev_;
     if (scope_auto_follow_ && (scope_follow_x_ || scope_follow_y_)) {
