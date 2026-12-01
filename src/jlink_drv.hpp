@@ -23,6 +23,13 @@ struct RttChannel {
   int index = 0;
   std::string name;
   std::uint32_t up_addr = 0;    // 上行缓冲区地址（目标侧）
+
+  // 自己读 RTT 需要的四个地址/尺寸（JLINKARM_RTTERMINAL_* 在 H7 上绑不上，
+  // 我们直接按 SEGGER RTT 的内存布局读写，兼容任意 RAM 位置）。
+  std::uint32_t buf_addr = 0;
+  std::uint32_t buf_size = 0;
+  std::uint32_t wroff_addr = 0;
+  std::uint32_t rdoff_addr = 0;
   std::uint32_t up_size = 0;    // 上行缓冲区大小
   std::uint32_t down_addr = 0;  // 下行缓冲区地址
   std::uint32_t down_size = 0;
@@ -85,6 +92,7 @@ class JLinkDrv {
       {0x30000000u, 0x30020000u},
   };
   int rtt_start_rc_ = -1;
+  std::vector<RttChannel> rtt_chans_;
   std::uint32_t rtt_scan_begin_ = 0x20000000u;
   std::uint32_t rtt_scan_end_ = 0x20040000u;
 
@@ -98,6 +106,7 @@ class JLinkDrv {
   using FnReadMem = int (*)(std::uint32_t, std::uint32_t, void*);
   using FnReadMemHW = int (*)(std::uint32_t, std::uint32_t, void*);
   using FnReadMemEx = int (*)(std::uint32_t, std::uint32_t, void*, std::uint8_t);
+  using FnWriteMem = int (*)(std::uint32_t, std::uint32_t, const void*);
   using FnReadMemU32 = int (*)(std::uint32_t, std::uint32_t, std::uint32_t*,
                                std::uint8_t*);
   using FnReset = int (*)();
@@ -116,6 +125,7 @@ class JLinkDrv {
   FnReadMem fn_read_mem_ = nullptr;
   FnReadMemHW fn_read_mem_hw_ = nullptr;
   FnReadMemEx fn_read_mem_ex_ = nullptr;
+  FnWriteMem fn_write_mem_ = nullptr;
   FnReadMemU32 fn_read_mem_u32_ = nullptr;
   FnReset fn_reset_ = nullptr;
   FnGo fn_go_ = nullptr;

@@ -87,6 +87,7 @@ bool JLinkDrv::load(std::string& err) {
   fn_connect_ = reinterpret_cast<FnConnect>(lib_.symbol("JLINKARM_Connect"));
   fn_halt_ = reinterpret_cast<FnHalt>(lib_.symbol("JLINKARM_Halt"));
   fn_read_mem_ = reinterpret_cast<FnReadMem>(lib_.symbol("JLINKARM_ReadMem"));
+  fn_write_mem_ = reinterpret_cast<FnWriteMem>(lib_.symbol("JLINKARM_WriteMem"));
   fn_read_mem_hw_ = reinterpret_cast<FnReadMemHW>(lib_.symbol("JLINKARM_ReadMemHW"));
   fn_read_mem_ex_ = reinterpret_cast<FnReadMemEx>(lib_.symbol("JLINKARM_ReadMemEx"));
   fn_read_mem_u32_ = reinterpret_cast<FnReadMemU32>(lib_.symbol("JLINKARM_ReadMemU32"));
@@ -112,6 +113,7 @@ void JLinkDrv::unload() {
   fn_connect_ = nullptr;
   fn_set_speed_ = nullptr;
   fn_read_mem_ = nullptr;
+  fn_write_mem_ = nullptr;
   fn_read_mem_hw_ = nullptr;
   fn_read_mem_ex_ = nullptr;
   fn_read_mem_u32_ = nullptr;
@@ -391,6 +393,63 @@ int JLinkDrv::rtt_read(std::uint32_t channel, char* buf, int cap) {
     std::memcpy(buf, line, static_cast<std::size_t>(n));
     return n;
   }
+  // 自己按 SEGGER RTT 的内存布局读：JLINKARM_RTTERMINAL_* 在 H7（AXI SRAM）
+  // 上返回 -1、一直接不到数据，而目标侧的 WrOff 明明在往前走。这里读
+  // WrOff/RdOff、按环形缓冲搬运、再把 RdOff 写回去，完全不依赖 DLL 的终端。
+  if (!rtt_chans_.empty() && fn_write_mem_ != nullptr) {
+    const RttChannel* ch = nullptr;
+    for (const auto& c : rtt_chans_) {
+      if (c.index == static_cast<int>(channel)) {
+        ch = &c;
+        break;
+      }
+    }
+    if (ch != nullptr && ch->buf_addr != 0 && ch->buf_size > 1) {
+      std::string e2;
+      std::uint8_t raw[8] = {0};
+      if (read_mem_bytes(ch->wroff_addr, raw, 4, e2) &&
+          read_mem_bytes(ch->rdoff_addr, raw + 4, 4, e2)) {
+        const auto rdle = [](const std::uint8_t* p) {
+          return static_cast<std::uint32_t>(p[0]) |
+                 (static_cast<std::uint32_t>(p[1]) << 8) |
+                 (static_cast<std::uint32_t>(p[2]) << 16) |
+                 (static_cast<std::uint32_t>(p[3]) << 24);
+        };
+        const std::uint32_t wr = rdle(raw);
+        const std::uint32_t rd = rdle(raw + 4);
+        if (wr < ch->buf_size && rd < ch->buf_size && wr != rd) {
+          const std::uint32_t avail =
+              (wr > rd) ? (wr - rd) : (ch->buf_size - rd + wr);
+          int n = static_cast<int>(avail);
+          if (n > cap) n = cap;
+          if (n > 0) {
+            const std::uint32_t first =
+                (static_cast<std::uint32_t>(n) < ch->buf_size - rd)
+                    ? static_cast<std::uint32_t>(n)
+                    : (ch->buf_size - rd);
+            bool ok = read_mem_bytes(ch->buf_addr + rd, reinterpret_cast<std::uint8_t*>(buf),
+                                     static_cast<int>(first), e2);
+            if (ok && static_cast<std::uint32_t>(n) > first) {
+              ok = read_mem_bytes(ch->buf_addr,
+                                  reinterpret_cast<std::uint8_t*>(buf) + first,
+                                  n - static_cast<int>(first), e2);
+            }
+            if (ok) {
+              const std::uint32_t new_rd =
+                  (rd + static_cast<std::uint32_t>(n)) % ch->buf_size;
+              const std::uint8_t le[4] = {
+                  static_cast<std::uint8_t>(new_rd & 0xFFu),
+                  static_cast<std::uint8_t>((new_rd >> 8) & 0xFFu),
+                  static_cast<std::uint8_t>((new_rd >> 16) & 0xFFu),
+                  static_cast<std::uint8_t>((new_rd >> 24) & 0xFFu)};
+              fn_write_mem_(ch->rdoff_addr, 4, le);
+              return n;
+            }
+          }
+        }
+      }
+    }
+  }
   if (fn_rtt_read_ == nullptr) return -1;
   return fn_rtt_read_(channel, buf, cap);
 }
@@ -550,8 +609,14 @@ bool JLinkDrv::rtt_scan_channels(std::vector<RttChannel>& out, std::string& err)
       }
     }
     if (ch.up_size == 0) continue;  // 没配缓冲区的通道固件里用不到
+    // 自读 RTT 需要：缓冲区地址/大小 + WrOff/RdOff 的地址（描述符各字段跟在后面）
+    ch.buf_addr = ch.up_addr;
+    ch.buf_size = ch.up_size;
+    ch.wroff_addr = found + 24 + i * kRttBufDescSize + 12;
+    ch.rdoff_addr = found + 24 + i * kRttBufDescSize + 16;
     out.push_back(ch);
   }
+  rtt_chans_ = out;
 
   const std::uint32_t down_base = 24 + num_up * kRttBufDescSize;
   for (std::uint32_t i = 0; i < num_down; ++i) {
