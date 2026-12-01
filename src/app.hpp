@@ -70,6 +70,7 @@ private:
   void start_worker(const std::string& kind, std::function<bool(std::string&)> fn,
                        int timeout_ms = 8000);
   void poll_worker();
+  void recover_abandoned_connect();
   void begin_connect();
   void import_device_list();
 
@@ -187,6 +188,8 @@ private:
 
   // 后台任务状态（见 start_worker）。connecting_ 用于把「连接中…」显示在状态徽章上。
   bool connecting_ = false;
+  // 连接超时被放弃后置位：如果驱动迟到地成功打开，用来把状态补回来。
+  bool connect_abandoned_ = false;
   bool importing_devices_ = false;
 
   class Impl;

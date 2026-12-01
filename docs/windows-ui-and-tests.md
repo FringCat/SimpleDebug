@@ -293,3 +293,26 @@ $env:SIMPLEDEBUG_FAKE_RTT = "1"
 - `ver` → 回显 `> ver`（强调色）+ `Microsoft Windows [Version 10.0.26200.9974]`。
 - 切换 shell（combo）会重启会话并把工作目录设成 `--root` 指定的工程目录。
 - 输入框回车后焦点保持，可连续敲命令。
+## 10. 实机验证（野火 STM32H750XB / J-Link V9）
+
+### 10.1 台架固件
+`D:\A-Work\AAA_projects\H750_bench`（独立小工程，gcc 12.2.1）：`linker.ld` + `startup.c` +
+`rtt_min.c` + `main.c`。SysTick 1 kHz 更新 `g_sine/g_cos/g_ramp/g_sim_adc/g_state`，
+RTT 三通道（Terminal / Telemetry / Log）。已烧进内部 Flash 并用 J-Link CLI 验证运行
+（`g_tick` 递增、`0x24000000` 读到 `"SEGGER R"`）。原内部 Flash 备份在
+`H750_bench\backup_internal_flash.bin`。
+
+### 10.2 实机暴露并修掉的问题
+
+| 现象 | 根因 | 修法 |
+| --- | --- | --- |
+| 芯片 ID 显示 `0x00000000` | H7 的 DBGMCU 在 `0x5C004000`，不是 `0xE0042000` | 读不到时回退到 H7 基址，现已显示 `0x00000450` |
+| 界面永远停在「连接中…」 | 探针被占用时 `JLINKARM_Open/Connect` 一直阻塞，没有超时 | 后台任务 8 s（连接）/30 s（器件导入）超时，放弃并 detach 卡住的线程，界面解锁并给出可操作提示 |
+| 超时后界面自相矛盾（徽章「已连接」、状态行「连接超时」） | 被放弃的线程迟到成功，驱动已开但状态机没跟上 | `recover_abandoned_connect()`：检测到驱动已打开就补成 Connected 并补扫 RTT 通道 |
+| 实机扫不到 RTT 控制块 | 默认扫描窗口只有 `0x20000000..0x20040000`，H7 把 `.data` 放在 AXI `0x24000000` | 默认扫三段（`0x20000000`/`0x24000000`/`0x30000000`），块大小 1 KB → 4 KB |
+
+### 10.3 未解决
+- 连接 `STM32H750XB` 时 J-Link 会弹 `J-Link script: File function InitStep() returned
+  with error code -1`，把连接线程堵住直到手动关闭。同样的 `device/speed/connect` 用
+  J-Link CLI 完全正常，怀疑是 `JLINKARM_ExecCommand("Device = ...")` + `Connect()` 这条
+  路径触发设备定义里的脚本；下一步试 `SetDeviceFamily` 或连接后重设设备。

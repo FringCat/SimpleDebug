@@ -1551,12 +1551,29 @@ void App::save_ui_prefs() {
   out << "lang=" << (lang_idx_ == 1 ? "en" : "zh") << '\n';
 }
 
+// 连接超时被放弃之后，卡在 JLINKARM_* 里的线程可能迟到地成功。
+// 此时驱动已经打开、状态机还停在"连接超时"，界面自相矛盾 —— 这里把它补回来。
+void App::recover_abandoned_connect() {
+  if (!connect_abandoned_ || connecting_) {
+    return;
+  }
+  if (state_ != State::Disconnected || !impl_->jlink.is_open()) {
+    return;
+  }
+  connect_abandoned_ = false;
+  state_ = State::Connected;
+  status_ = tr("connect_late_ok");
+  log_event(status_);
+  scan_rtt_channels();
+}
+
 void App::poll_backend() {
   if (!impl_) {
     return;
   }
 
   poll_worker();
+  recover_abandoned_connect();
 
   if (window_ != nullptr) {
     const float ui_scale = window_content_scale(window_);
@@ -1765,6 +1782,7 @@ void App::begin_connect() {
   sync_project_from_ui();
   target_id_valid_ = false;
   connecting_ = true;
+  connect_abandoned_ = false;
   status_ = tr("state_connecting");
   log_event(tr("connect"));
   log_event(tr("state_connecting"));
@@ -1821,6 +1839,7 @@ void App::poll_worker() {
     connecting_ = false;
     importing_devices_ = false;
     if (was_connecting) {
+      connect_abandoned_ = true;
       state_ = State::Disconnected;
       status_ = tr("connect_timeout");
       log_event(status_);
