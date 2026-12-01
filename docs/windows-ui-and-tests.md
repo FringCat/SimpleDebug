@@ -316,3 +316,15 @@ RTT 三通道（Terminal / Telemetry / Log）。已烧进内部 Flash 并用 J-L
   with error code -1`，把连接线程堵住直到手动关闭。同样的 `device/speed/connect` 用
   J-Link CLI 完全正常，怀疑是 `JLINKARM_ExecCommand("Device = ...")` + `Connect()` 这条
   路径触发设备定义里的脚本；下一步试 `SetDeviceFamily` 或连接后重设设备。
+### 10.4 实机复测清单（探针恢复后按此顺序做）
+
+| # | 操作 | 期望 |
+| --- | --- | --- |
+| 1 | 探针插好、板子**独立供电**，`JLink.exe -device STM32H750XB -si 1 -speed 4000 connect` | 输出 `Cortex-M7` 与 `O.K.`（只有 `Failed to initialize DAP` 说明目标没起来/没供电/swd 排线松） |
+| 2 | SimpleDebug 选 STM32H750XB → 连接 | 徽章「已连接」，芯片 ID `0x00000450`，无 `InitStep()` 弹框；日志出现「发现 3 个 RTT 通道」 |
+| 3 | RTT 面板 | 三个通道复选框都勾上；收到 `tick=` / `pulse` / `log:` 行，多通道时有 `[chN]` 前缀 |
+| 4 | RTT 选项：行首加时间戳 + 按十六进制显示 | 每行带 `[hh:mm:ss.mmm]`；勾十六进制后变成 16 字节一行的转储 |
+| 5 | 波形 → 选择变量 → 选 `g_sine/g_cos/g_ramp/g_sim_adc` → 启动监视 | 表格「当前值」跳动；曲线随 1 kHz SysTick 变化（正弦 ~±1，ramp 锯齿，adc 0~4095） |
+| 6 | 烧录面板 → 开始烧录（HEX = `bench.hex`） | 日志出现 J-Link 回显（`Downloading`/`Verifying`），状态回空闲，提示烧录成功 |
+| 7 | 终端面板 | 自动起 cmd，`ver`/`dir` 正常；重启按钮能换 shell |
+| 8 | UI：拖标签成浮动、拖回、隐藏全部面板看「空区域」提示、重置布局 | 无空洞、无裁切、无 ImGui 断言 |

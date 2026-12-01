@@ -1356,7 +1356,8 @@ bool App::init(GLFWwindow* window) {
     // 演示/自测模式：没有探针也能把 RTT 面板跑起来（数据来自 jlink_drv 的假数据源）。
     scan_rtt_channels();
     state_ = State::Connected;
-    status_ = tr("state_connected");
+    // 徽章上别写"已连接"——没有探针，写"演示模式"才不误导。
+    status_ = tr("demo_mode");
     impl_->monitor_stop = false;
     impl_->monitor_thread = std::thread(&App::Impl::monitor_loop, impl_);
     log_event("演示模式：RTT 数据来自内置假数据源（SIMPLEDEBUG_FAKE_RTT）");
