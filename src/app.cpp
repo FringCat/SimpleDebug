@@ -2444,9 +2444,11 @@ void App::setup_default_dock_layout(ImGuiID dockspace_id, const ImVec2& size) {
                                dock_left);
   ImGui::DockBuilderDockWindow(panel_window_name("tab_flash", "panel_flash").c_str(),
                                dock_bottom_left);
-  ImGui::DockBuilderDockWindow(panel_window_name("tab_rtt", "panel_rtt").c_str(), dock_bottom);
-  // 终端默认和 RTT 叠成一个 tab：两者都是"看输出 + 敲东西"，放一起最省地方。
   ImGui::DockBuilderDockWindow(panel_window_name("tab_term", "panel_term").c_str(), dock_bottom);
+  // 终端默认和 RTT 叠成一个 tab：两者都是"看输出 + 敲东西"，放一起最省地方。
+    // 后 dock 的窗口会成为该节点选中页：这里让 RTT 压后，启动即看到 RTT 数据，
+  // 终端排在它前面（仍然是同一标签组，点一下就能切）。
+  ImGui::DockBuilderDockWindow(panel_window_name("tab_rtt", "panel_rtt").c_str(), dock_bottom);
   ImGui::DockBuilderDockWindow(panel_window_name("tab_scope", "panel_scope").c_str(), dock_main);
   ImGui::DockBuilderFinish(dockspace_id);
 }
