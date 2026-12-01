@@ -83,8 +83,8 @@ void FlashRunner::run(std::filesystem::path script, std::filesystem::path repo_r
       [&](const std::string& line) {
         append_log(line);
         if (contains(line, "Verify failed") || contains(line, "ERROR:") ||
-            contains(line, "Could not") || contains(line, "FAILED") ||
-            contains(line, "not established")) {
+            contains(line, "Could not") || contains(line, "FAILED:") ||
+            contains(line, "Programming failed") || contains(line, "Erase failed")) {
           saw_error = true;
         }
         if (contains(line, "Verifying flash") || contains(line, "Verifying range")) {
