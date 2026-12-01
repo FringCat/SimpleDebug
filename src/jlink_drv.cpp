@@ -226,6 +226,11 @@ bool JLinkDrv::connect_swd(const char* device, int speed_khz, std::string& err) 
   }
   if (!connected) {
     err = connect_err.empty() ? "target connect failed" : connect_err;
+    // 探针能开、但目标不响应（SWD 握不上手）时给出可执行的排查顺序，
+    // 别只丢一句 "connect failed"。实测野火 H750 板最常见是没独立供电。
+    err += "。排查顺序：① 小板子是否单独供电（J-Link 不给目标供电）"
+           "② SWD 排线是否插牢/插在 JTAG 口 ③ BOOT0 拨码是否被改"
+           "④ 目标是否被别的程序 halt 住";
     return false;
   }
 
