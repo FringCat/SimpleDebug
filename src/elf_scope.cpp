@@ -13,10 +13,24 @@
 namespace md {
 namespace {
 
-constexpr std::uint32_t kRamLow = 0x20000000u;
-constexpr std::uint32_t kRamHigh = 0x20100000u;
+// RAM 窗口：原来只认 0x20000000..0x20100000（F4/G4 的 SRAM），H7 的变量全在
+// AXI(0x24000000)/D2(0x30000000)/D3(0x38000000)，会被整体过滤掉 -> 面板报
+// "no plot-able RAM symbol found"。这里按家族列出窗口。
+struct RamWindow { std::uint32_t lo; std::uint32_t hi; };
+constexpr RamWindow kRamWindows[] = {
+    {0x20000000u, 0x20100000u},  // F4/G4 SRAM，也是 H7 的 DTCM
+    {0x24000000u, 0x24090000u},  // H7 AXI SRAM (512K)
+    {0x30000000u, 0x30048000u},  // H7 D2 SRAM (288K)
+    {0x38000000u, 0x38010000u},  // H7 D3 SRAM (64K)
+};
+bool in_ram(std::uint32_t addr) {
+  for (const RamWindow& w : kRamWindows) {
+    if (addr >= w.lo && addr < w.hi) return true;
+  }
+  return false;
+}
 
-bool in_ram(std::uint32_t addr) { return addr >= kRamLow && addr < kRamHigh; }
+
 
 ScopeValueType type_from_dwarf(char kind, std::uint32_t size) {
   if (kind == 'f' && size == 4) return ScopeValueType::Float32;
