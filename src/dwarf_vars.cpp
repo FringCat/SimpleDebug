@@ -30,8 +30,22 @@ namespace {
 // ---------------------------------------------------------------------------
 // 与 Python 参考实现对应的常量
 // ---------------------------------------------------------------------------
-constexpr std::uint32_t kRamLo = 0x20000000u; // RAM_LO
-constexpr std::uint32_t kRamHi = 0x20100000u; // RAM_HI
+// RAM 窗口要和 elf_scope.cpp 保持一致：原来的 0x20000000..0x20100000 只覆盖
+// F4/G4 的 SRAM，H7 的全局量在 AXI(0x24000000)/D2/D3，会被整体丢掉，结果 DWARF
+// 一条都出不来，elf_scope 退回 symtab（没有类型信息 -> 所有 4 字节变量当 int）。
+struct RamWin { std::uint32_t lo; std::uint32_t hi; };
+constexpr RamWin kRamWins[] = {
+    {0x20000000u, 0x20100000u},  // F4/G4 SRAM + H7 DTCM
+    {0x24000000u, 0x24090000u},  // H7 AXI SRAM
+    {0x30000000u, 0x30048000u},  // H7 D2 SRAM
+    {0x38000000u, 0x38010000u},  // H7 D3 SRAM
+};
+bool in_ram_window(std::uint32_t a) {
+    for (const RamWin& w : kRamWins) {
+        if (a >= w.lo && a < w.hi) return true;
+    }
+    return false;
+}
 constexpr int kMaxStructDepth = 12;           // MAX_STRUCT_DEPTH
 constexpr int kMaxTypeDepth = 16;             // resolve_type 的递归上限
 
@@ -1456,7 +1470,7 @@ private:
                                         address)) {
                 continue;
             }
-            if (address < kRamLo || address >= kRamHi) continue;
+            if (!in_ram_window(address)) continue;
 
             expand_plottable(name, address, type_off, 0, d->source_idx, rows, seen);
         }
