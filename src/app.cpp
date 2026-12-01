@@ -524,6 +524,7 @@ public:
       jlink.ensure_running(err);
     }
     char buf[512];
+    unsigned rtt_tick = 0;
     using clock = std::chrono::steady_clock;
     // ReadMem 高频会 halt CPU，干扰 FOC 中断更新变量；降低频率并用 ReadMemHW
     const auto period = std::chrono::microseconds(2000);
@@ -532,7 +533,12 @@ public:
       hss.poll();
       // 按启用位掩码逐通道读（bit i = 通道 i），按通道分别缓存，
       // UI 侧再决定是混合显示（带 [chN] 前缀）还是只看某一个。
-      const int mask = rtt_chan_mask.load(std::memory_order_relaxed);
+      //
+      // 但 RTT 不能跟采样抢同一个 2ms 节拍：一个通道一次要 3~4 次 J-Link
+      // 事务（读 WrOff/RdOff、两次缓冲搬运、回写 RdOff），3 个通道就能把
+      // 一轮循环拖到 10ms 以上，采样间隔抖成锯齿 —— 波形"变形"就是这么来的。
+      // 文本人眼看不过来，20ms 刷一次足够，中间把带宽让给 HSS 采样。
+      const int mask = (rtt_tick++ % 10 == 0) ? rtt_chan_mask.load(std::memory_order_relaxed) : 0;
       if (mask != 0) {
         std::lock_guard<std::mutex> lock(rtt_mu);
         for (int ch = 0; ch < 8; ++ch) {
