@@ -75,6 +75,13 @@ class JLinkDrv {
   mutable std::recursive_mutex mu_;
   std::atomic<bool> loaded_{false};
   std::atomic<bool> open_{false};
+  // 默认扫三条常见 RAM：DTCM/SRAM、H7 AXI SRAM、H7 D2 SRAM1-3。
+  // 用户显式 set_rtt_scan_range() 之后只扫那一段。
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> rtt_scan_ranges_ = {
+      {0x20000000u, 0x20040000u},
+      {0x24000000u, 0x24080000u},
+      {0x30000000u, 0x30020000u},
+  };
   std::uint32_t rtt_scan_begin_ = 0x20000000u;
   std::uint32_t rtt_scan_end_ = 0x20040000u;
 

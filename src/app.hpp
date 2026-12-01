@@ -67,7 +67,8 @@ private:
 
   // 后台任务：J-Link 的连接、器件列表导入都会阻塞几秒到几十秒，
   // 全部丢到工作线程，UI 只显示「连接中…」和进度，不再假死。
-  void start_worker(const std::string& kind, std::function<bool(std::string&)> fn);
+  void start_worker(const std::string& kind, std::function<bool(std::string&)> fn,
+                       int timeout_ms = 8000);
   void poll_worker();
   void begin_connect();
   void import_device_list();

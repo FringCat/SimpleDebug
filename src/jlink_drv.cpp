@@ -385,6 +385,8 @@ int JLinkDrv::rtt_write(std::uint32_t channel, const char* buf, int len) {
 }
 
 void JLinkDrv::set_rtt_scan_range(std::uint32_t begin, std::uint32_t end) {
+  // 显式范围优先：清掉默认的三段，只扫用户给的那一段。
+  rtt_scan_ranges_.clear();
   if (end <= begin || (end - begin) > (16u << 20)) {
     return;  // 只接受合理窗口，避免误配置把 4GB 都扫一遍
   }
@@ -432,24 +434,35 @@ bool JLinkDrv::rtt_scan_channels(std::vector<RttChannel>& out, std::string& err)
     return false;
   }
 
-  // 1) 在 RAM 里按 1KB 粒度找 "SEGGER RTT" 魔数。
+  // 1) 在 RAM 里找 "SEGGER RTT" 魔数。
+  //    扫描范围默认覆盖三条常见 RAM：DTCM/SRAM(0x20000000)、
+  //    H7 的 AXI SRAM(0x24000000)、H7 的 D2 SRAM1-3(0x30000000)。
+  //    只扫用户显式设置的那一段的话，H7 上把 RTT 放在 AXI 就永远找不到。
   const std::uint8_t magic[10] = {'S', 'E', 'G', 'G', 'E', 'R', ' ', 'R', 'T', 'T'};
-  constexpr int kBlock = 1024;
-  std::uint8_t block[kBlock + 16];
+  constexpr int kBlock = 4096;
+  std::vector<std::uint8_t> block(kBlock + 16);
   std::string read_err;
   std::uint32_t found = 0;
-  for (std::uint32_t addr = rtt_scan_begin_; addr < rtt_scan_end_; addr += kBlock) {
-    const int n = static_cast<int>(
-        std::min<std::uint32_t>(kBlock + 16, rtt_scan_end_ - addr));
-    if (!read_mem_bytes(addr, block, n, read_err)) {
-      // 读到空洞（比如 SRAM 之外）就跳过，不整体失败
-      continue;
-    }
-    for (int i = 0; i + 10 <= n; ++i) {
-      if (std::memcmp(block + i, magic, sizeof(magic)) == 0) {
-        found = addr + static_cast<std::uint32_t>(i);
-        break;
+  if (rtt_scan_ranges_.empty()) {
+    rtt_scan_ranges_.push_back({rtt_scan_begin_, rtt_scan_end_});
+  }
+  for (const auto& range : rtt_scan_ranges_) {
+    const std::uint32_t rbegin = range.first;
+    const std::uint32_t rend = range.second;
+    for (std::uint32_t addr = rbegin; addr < rend; addr += kBlock) {
+      const int n = static_cast<int>(
+          std::min<std::uint32_t>(kBlock + 16, rend - addr));
+      if (!read_mem_bytes(addr, block.data(), n, read_err)) {
+        // 读到空洞（比如 SRAM 之外）就跳过，不整体失败
+        continue;
       }
+      for (int i = 0; i + 10 <= n; ++i) {
+        if (std::memcmp(block.data() + i, magic, sizeof(magic)) == 0) {
+          found = addr + static_cast<std::uint32_t>(i);
+          break;
+        }
+      }
+      if (found != 0) break;
     }
     if (found != 0) break;
   }

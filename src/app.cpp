@@ -402,6 +402,11 @@ public:
   std::mutex worker_mu;
   std::string worker_kind;
   std::string worker_msg;
+  // 超时/放弃：J-Link 被别的程序占着时 JLINKARM_Open/Connect 会一直阻塞
+  // （SEGGER 还会弹它自己的探针选择框），没有超时的话界面就永远停在"连接中…"。
+  std::atomic<unsigned long long> worker_gen{0};
+  std::chrono::steady_clock::time_point worker_deadline{};
+  int worker_timeout_ms = 8000;
 
   bool worker_busy() const { return worker_running.load(); }
 
@@ -410,10 +415,13 @@ public:
     return worker_msg;
   }
 
-  void start_worker(const std::string& kind, std::function<bool(std::string&)> fn) {
+  void start_worker(const std::string& kind, std::function<bool(std::string&)> fn,
+                    int timeout_ms = 8000) {
     if (worker_running.load()) {
       return;
     }
+    // 上一轮如果已经超时被放弃，线程可能还卡在 JLINKARM_* 里：不能再 join，
+    // 直接把它丢给系统（进程退出时自然回收）。
     if (worker_thread.joinable()) {
       worker_thread.join();
     }
@@ -424,7 +432,11 @@ public:
     }
     worker_code.store(0);
     worker_running.store(true);
-    worker_thread = std::thread([this, fn]() {
+    worker_timeout_ms = timeout_ms;
+    worker_deadline = std::chrono::steady_clock::now() +
+                      std::chrono::milliseconds(timeout_ms);
+    const unsigned long long my_gen = worker_gen.fetch_add(1) + 1;
+    worker_thread = std::thread([this, fn, my_gen]() {
       std::string msg;
       bool ok = false;
       try {
@@ -436,6 +448,10 @@ public:
         msg = "未知错误";
         ok = false;
       }
+      // 被放弃的旧任务：结果直接丢掉，别去动新一轮的状态。
+      if (worker_gen.load() != my_gen) {
+        return;
+      }
       {
         std::lock_guard<std::mutex> lock(worker_mu);
         worker_msg = msg;
@@ -443,6 +459,25 @@ public:
       worker_code.store(ok ? 1 : 2);
       worker_running.store(false);
     });
+  }
+
+  // 超时检查：返回 true 表示刚刚判超时（界面要给出提示并解锁）。
+  bool check_worker_timeout() {
+    if (!worker_running.load()) {
+      return false;
+    }
+    if (std::chrono::steady_clock::now() < worker_deadline) {
+      return false;
+    }
+    worker_gen.fetch_add(1);  // 让卡住的旧线程回来时被当成过期结果
+    worker_running.store(false);
+    worker_code.store(0);
+    worker_kind.clear();
+    // 卡住的线程不能再 join（会一起卡死），只能 detach。
+    if (worker_thread.joinable()) {
+      worker_thread.detach();
+    }
+    return true;
   }
 
   // 取走已完成任务的结果；没有结果时返回 false。
@@ -462,8 +497,17 @@ public:
   }
 
   void wait_worker() {
+    // 最多等 2 秒：卡在驱动里的线程等不回来，进程退出时由系统回收。
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (worker_running.load() && std::chrono::steady_clock::now() < limit) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
     if (worker_thread.joinable()) {
-      worker_thread.join();
+      if (worker_running.load()) {
+        worker_thread.detach();
+      } else {
+        worker_thread.join();
+      }
     }
     worker_running.store(false);
     worker_code.store(0);
@@ -1708,8 +1752,9 @@ void App::log_scope_sample_snapshot() {
   }
 }
 
-void App::start_worker(const std::string& kind, std::function<bool(std::string&)> fn) {
-  impl_->start_worker(kind, std::move(fn));
+void App::start_worker(const std::string& kind, std::function<bool(std::string&)> fn,
+                       int timeout_ms) {
+  impl_->start_worker(kind, std::move(fn), timeout_ms);
 }
 
 void App::begin_connect() {
@@ -1739,7 +1784,13 @@ void App::begin_connect() {
     }
     std::uint32_t id = 0;
     std::string id_err;
-    if (impl_->jlink.read_u32(0xE0042000, id, id_err)) {
+    // DBGMCU 基址按系列不同：F0/F1/F2/F4/L4 在 0xE0042000，
+    // H7 在 APB3 上的 0x5C004000（读 0xE0042000 只会拿到 0）。
+    if (impl_->jlink.read_u32(0xE0042000u, id, id_err) && id != 0u && id != 0xFFFFFFFFu) {
+      target_id_ = id;
+      target_id_valid_ = true;
+    } else if (impl_->jlink.read_u32(0x5C004000u, id, id_err) && id != 0u &&
+               id != 0xFFFFFFFFu) {
       target_id_ = id;
       target_id_valid_ = true;
     }
@@ -1748,7 +1799,7 @@ void App::begin_connect() {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     impl_->jlink.rtt_start(ignore);
     return true;
-  });
+  }, 8000);
 }
 
 void App::import_device_list() {
@@ -1761,10 +1812,23 @@ void App::import_device_list() {
   const auto cache = JLinkDeviceDatabase::default_cache_path(impl_->root);
   start_worker("devices", [this, cache](std::string& msg) {
     return impl_->devices.export_from_jlink(cache, msg);
-  });
+  }, 30000);
 }
 
 void App::poll_worker() {
+  if (impl_->check_worker_timeout()) {
+    const bool was_connecting = connecting_;
+    connecting_ = false;
+    importing_devices_ = false;
+    if (was_connecting) {
+      state_ = State::Disconnected;
+      status_ = tr("connect_timeout");
+      log_event(status_);
+    } else {
+      log_event(tr("worker_timeout"));
+    }
+    return;
+  }
   std::string kind;
   bool ok = false;
   std::string msg;
